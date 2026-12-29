@@ -436,6 +436,7 @@ module tb_SocProtocolFsm;
             check({rx_busy, rx_abort, stimuli_valid, wr_en, rd_req, tx_frame_active, tx_send}
                   === '0, {scenario, ": reset must clear protocol activity"});
             check(stimuli_out === '0, {scenario, ": reset must clear stimulus data"});
+            check(dut.tx_pending === 1'b0, {scenario, ": reset must clear pending TX snapshot"});
         end
         tx_busy = 1'b0;
         rst_n = 1'b1;
