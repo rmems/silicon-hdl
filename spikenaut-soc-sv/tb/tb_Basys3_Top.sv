@@ -740,6 +740,18 @@ module tb_spikenaut_soc_basys3_top #(
         end
 
         // ------------------------------------------------------------
+        // The simulation replay probe is still an invalid write on the
+        // default build. It must not stop the 1 ms clock or produce an ACK.
+        uart_send_byte(8'hA5);
+        uart_send_byte(8'hFE);
+        uart_send_byte(8'h01);
+        uart_send_byte(8'h01);
+        uart_send_byte(8'hFE);
+        wait_tick_applied();
+        check_int(tick_count, 4, "ignored replay probe must not pause the divider");
+        check(!dut.replay_mode && !dut.bridge_tx_busy && !dut.tx_frame_active,
+              "default v3 must ignore ENTER");
+
         // Test 5: a complete UART frame reaches the next logical tick
         //
         // The 33-byte frame lasts longer than one tick at 115200 baud.  Its

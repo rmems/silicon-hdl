@@ -310,3 +310,6 @@ jobs:
             testdata/supervisor_parity/expected_trace.json \
             testdata/supervisor_parity/observed.json \
             -o testdata/supervisor_parity/parity_report.json
+
+      - name: Compare two simulated host-step UART schedules
+        run: python3 scripts/test_host_step.py
