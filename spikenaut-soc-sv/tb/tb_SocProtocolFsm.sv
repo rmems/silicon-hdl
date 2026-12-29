@@ -407,6 +407,88 @@ module tb_SocProtocolFsm;
         end
     endfunction
 
+    // Keep the stream and pulse counters across reset so a stale command or
+    // byte cannot disappear when the test advances to the next request.
+    task automatic reset_and_expect_response(
+        input string scenario,
+        input logic [7:0] prefix[$],
+        input logic [7:0] tail[$]
+    );
+        int stimuli_before, writes_before, reads_before, aborts_before;
+        int tx_before;
+        int errors_before;
+
+        errors_before  = errors;
+        stimuli_before = stimuli_valid_pulses;
+        writes_before  = wr_en_pulses;
+        reads_before   = rd_ack_pulses;
+        aborts_before  = rx_abort_pulses;
+        tx_before      = tx_stream_count;
+
+        foreach (prefix[i])
+            send_rx_byte(prefix[i]);
+        if (prefix.size() != 0)
+            check(rx_busy === 1'b1, {scenario, ": partial frame must be active at reset"});
+
+        rst_n = 1'b0;
+        repeat (2) begin
+            @(negedge clk);
+            check({rx_busy, rx_abort, stimuli_valid, wr_en, rd_req, tx_frame_active, tx_send}
+                  === '0, {scenario, ": reset must clear protocol activity"});
+            check(stimuli_out === '0, {scenario, ": reset must clear stimulus data"});
+            check(dut.tx_pending === 1'b0, {scenario, ": reset must clear pending TX snapshot"});
+        end
+        tx_busy = 1'b0;
+        rst_n = 1'b1;
+
+        // These bytes would finish the pre-reset request if RX state survived.
+        // None is a sync byte, so a fresh parser must ignore them.
+        foreach (tail[i])
+            send_rx_byte(tail[i]);
+        repeat (IDLE_TIMEOUT_CYCLES + 2) @(negedge clk);
+        check(rx_busy === 1'b0 && tx_frame_active === 1'b0,
+              {scenario, ": protocol must be idle before the next request"});
+        check(stimuli_out === '0, {scenario, ": stale stimulus data after reset"});
+        check_int(stimuli_valid_pulses, stimuli_before, {scenario, ": stale stimulus commit"});
+        check_int(wr_en_pulses, writes_before, {scenario, ": stale write commit"});
+        check_int(rd_ack_pulses, reads_before, {scenario, ": stale RAM read"});
+        check_int(rx_abort_pulses, aborts_before, {scenario, ": stale RX timeout"});
+        check_int(tx_stream_count, tx_before, {scenario, ": old TX bytes after reset"});
+
+        // Model the SoC issuing frame_send only after it accepts and processes
+        // the fresh stimulus. Check every new lane before issuing that trigger.
+        send_rx_byte(8'hAA);
+        for (int lane = 0; lane < NUM_NEURONS; lane++) begin
+            send_rx_byte(8'(8'h30 + lane));
+            send_rx_byte(8'(8'h60 + lane));
+        end
+        @(negedge clk);
+        check(stimuli_valid === 1'b1, {scenario, ": fresh request must commit"});
+        for (int lane = 0; lane < NUM_NEURONS; lane++)
+            check_word(stimuli_out[lane*WORD_WIDTH +: WORD_WIDTH],
+                       {8'(8'h30 + lane), 8'(8'h60 + lane)},
+                       {scenario, $sformatf(": fresh stimulus lane %0d", lane)});
+
+        load_live_snapshot(16'h4200, 16'hA55A, 16'hC33C);
+        remember_expected();
+        stream_rd = tx_before;
+        trigger_response();
+        for (int b = 0; b < FRAME_BYTES; b++)
+            expect_stream_byte(expected_response_byte(b),
+                               {scenario, $sformatf(": fresh response byte %0d", b)});
+        repeat (WAIT_BOUND) @(negedge clk);
+        check(tx_frame_active === 1'b0, {scenario, ": serializer must finish"});
+        check_int(tx_stream_count, tx_before + FRAME_BYTES,
+                  {scenario, ": exactly one fresh response"});
+        check_int(stimuli_valid_pulses, stimuli_before + 1,
+                  {scenario, ": exactly one fresh stimulus commit"});
+        check_int(wr_en_pulses, writes_before, {scenario, ": unexpected write during recovery"});
+        check_int(rd_ack_pulses, reads_before, {scenario, ": unexpected read during recovery"});
+        check_int(rx_abort_pulses, aborts_before, {scenario, ": unexpected abort during recovery"});
+        if (errors == errors_before)
+            $display("PASS: %s", scenario);
+    endtask
+
     initial begin
         logic [7:0] observed;
         int baseline_pulses;
@@ -918,6 +1000,44 @@ module tb_SocProtocolFsm;
                        "lane 0 must keep READ_SYNC_BYTE as Q8.8 data, not a read opcode");
             check_int(rd_ack_pulses, baseline_reads,
                       "mid-payload READ_SYNC_BYTE must not create a RAM read");
+            rd_grant_en = 1'b0;
+        end
+
+        // RM-922: reset the parser with one byte missing from each command.
+        // Enable the mock RAM grant so any stale read becomes observable.
+        begin : reset_regressions
+            logic [7:0] stimulus_prefix[$];
+            logic [7:0] empty_bytes[$];
+            int tx_start;
+
+            @(negedge clk);
+            rd_grant_en = 1'b1;
+            stimulus_prefix.push_back(8'hAA);
+            for (int b = 0; b < NUM_NEURONS * 2 - 1; b++)
+                stimulus_prefix.push_back(8'(8'h10 + b));
+            reset_and_expect_response("reset during partial stimulus",
+                                      stimulus_prefix, '{8'h2F});
+            reset_and_expect_response("reset during partial RAM read",
+                                      '{READ_SYNC_BYTE, 8'h01, 8'h46, 8'h00}, '{8'h02});
+            reset_and_expect_response("reset during partial RAM write",
+                                      '{WRITE_SYNC_BYTE, 8'h02, 8'h57, 8'hBE}, '{8'hEF});
+
+            // Observe the first word on the byte interface, then hold TX busy
+            // while a distinct second snapshot is queued. Reset must discard both.
+            tx_start = tx_stream_count;
+            load_live_snapshot(16'hA1B2, 16'h1234, 16'h5678);
+            trigger_response();
+            wait_for_tx_byte(observed);
+            check_byte(observed, 8'hA1, "reset during TX: old response byte 0");
+            wait_for_tx_byte(observed);
+            check_byte(observed, 8'hB2, "reset during TX: old response byte 1");
+            tx_busy = 1'b1;
+            load_live_snapshot(16'hC3D4, 16'h9ABC, 16'hDEF0);
+            trigger_response();
+            check_int(tx_stream_count, tx_start + 2, "reset during TX: two old bytes sent");
+            check(tx_frame_active === 1'b1 && dut.tx_pending === 1'b1,
+                  "reset during TX: active and pending snapshots must exist before reset");
+            reset_and_expect_response("reset during response TX", empty_bytes, empty_bytes);
             rd_grant_en = 1'b0;
         end
 
