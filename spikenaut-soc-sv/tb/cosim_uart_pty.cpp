@@ -153,6 +153,54 @@ bool write_all(int fd, uint8_t byte) {
     }
 }
 
+int run_uart(Vspikenaut_soc_basys3_top& top, int master) {
+    UartLineDriver rx_line;
+    UartLineMonitor tx_line;
+    uint64_t cycles = 0;
+    uint64_t bytes_to_soc = 0;
+    uint64_t bytes_from_soc = 0;
+    const auto started = std::chrono::steady_clock::now();
+
+    while (!g_stop) {
+        // Stimulus on the falling edge, sampling after the rising edge: the same
+        // discipline as the SystemVerilog testbenches.
+        top.clk = 0;
+        top.uart_rx = rx_line.next_level();
+        top.eval();
+        top.clk = 1;
+        top.eval();
+        ++cycles;
+
+        uint8_t byte = 0;
+        if (tx_line.sample(top.uart_tx != 0, byte)) {
+            ++bytes_from_soc;
+            if (!write_all(master, byte)) {
+                std::perror("cosim_uart_pty: pty write");
+                return 2;
+            }
+        }
+
+        // Once per bit time is far more often than a host can fill the backlog.
+        if (cycles % kClksPerBit == 0 && rx_line.backlog() < 64) {
+            uint8_t in[64];
+            const ssize_t n = ::read(master, in, sizeof in);
+            for (ssize_t i = 0; i < n; ++i) rx_line.push(in[i]);
+            if (n > 0) bytes_to_soc += static_cast<uint64_t>(n);
+        }
+    }
+
+    const std::chrono::duration<double> wall = std::chrono::steady_clock::now() - started;
+    std::fprintf(stderr,
+                 "cosim_uart_pty: cycles=%llu wall=%.2fs (%.1f MHz) to_soc=%llu from_soc=%llu "
+                 "framing_errors=%llu\n",
+                 static_cast<unsigned long long>(cycles), wall.count(),
+                 static_cast<double>(cycles) / wall.count() / 1e6,
+                 static_cast<unsigned long long>(bytes_to_soc),
+                 static_cast<unsigned long long>(bytes_from_soc),
+                 static_cast<unsigned long long>(tx_line.framing_errors()));
+    return tx_line.framing_errors() == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -210,52 +258,9 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stderr, "cosim_uart_pty: %s sw=0x%04lX\n", slave_name, sw);
 
-    UartLineDriver rx_line;
-    UartLineMonitor tx_line;
-    uint64_t cycles = 0;
-    uint64_t bytes_to_soc = 0;
-    uint64_t bytes_from_soc = 0;
-    const auto started = std::chrono::steady_clock::now();
-
-    while (!g_stop) {
-        // Stimulus on the falling edge, sampling after the rising edge: the same
-        // discipline as the SystemVerilog testbenches.
-        top.clk = 0;
-        top.uart_rx = rx_line.next_level();
-        top.eval();
-        top.clk = 1;
-        top.eval();
-        ++cycles;
-
-        uint8_t byte = 0;
-        if (tx_line.sample(top.uart_tx != 0, byte)) {
-            ++bytes_from_soc;
-            if (!write_all(master, byte)) {
-                std::perror("cosim_uart_pty: pty write");
-                return 2;
-            }
-        }
-
-        // Once per bit time is far more often than a host can fill the backlog.
-        if (cycles % kClksPerBit == 0 && rx_line.backlog() < 64) {
-            uint8_t in[64];
-            const ssize_t n = ::read(master, in, sizeof in);
-            for (ssize_t i = 0; i < n; ++i) rx_line.push(in[i]);
-            if (n > 0) bytes_to_soc += static_cast<uint64_t>(n);
-        }
-    }
-
-    const std::chrono::duration<double> wall = std::chrono::steady_clock::now() - started;
-    std::fprintf(stderr,
-                 "cosim_uart_pty: cycles=%llu wall=%.2fs (%.1f MHz) to_soc=%llu from_soc=%llu "
-                 "framing_errors=%llu\n",
-                 static_cast<unsigned long long>(cycles), wall.count(),
-                 static_cast<double>(cycles) / wall.count() / 1e6,
-                 static_cast<unsigned long long>(bytes_to_soc),
-                 static_cast<unsigned long long>(bytes_from_soc),
-                 static_cast<unsigned long long>(tx_line.framing_errors()));
+    const int status = run_uart(top, master);
     top.final();
     close(slave_keepalive);
     close(master);
-    return tx_line.framing_errors() == 0 ? 0 : 1;
+    return status;
 }
