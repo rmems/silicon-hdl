@@ -222,6 +222,13 @@ module tb_spikenaut_soc_basys3_top #(
     int unsigned tick_count;
     int unsigned width_run;
     logic suppress_tick_monitor;
+    bit check_enter_silence;
+
+    // Watch every clock, including short replies that finish between ticks.
+    always @(posedge clk) begin
+        if (check_enter_silence && (dut.bridge_tx_send !== 1'b0 || uart_tx_line !== 1'b1))
+            $fatal(1, "default v3 transmitted during ignored ENTER probe");
+    end
     // Grant pulses while a dump runs — a fsm_rd_ack held past its
     // one-cycle port window shows up as a count above the word total.
     int unsigned rd_grant_count;
@@ -742,6 +749,7 @@ module tb_spikenaut_soc_basys3_top #(
         // ------------------------------------------------------------
         // The simulation replay probe is still an invalid write on the
         // default build. It must not stop the 1 ms clock or produce an ACK.
+        check_enter_silence = 1'b1;
         uart_send_byte(8'hA5);
         uart_send_byte(8'hFE);
         uart_send_byte(8'h01);
@@ -762,6 +770,9 @@ module tb_spikenaut_soc_basys3_top #(
         uart_send_byte(8'hAA);
         uart_send_byte(8'h00);
         uart_send_byte(8'h01);
+        // The next tick alone is less than seven byte times after ENTER.
+        // Keep watching through this partial request to cover the whole ACK.
+        check_enter_silence = 1'b0;
         check(dut.stimuli_pending === 1'b0,
               "partial UART frame must not have been consumed as a raw spike");
         for (int lane = 1; lane < NUM_NEURONS; lane++) begin

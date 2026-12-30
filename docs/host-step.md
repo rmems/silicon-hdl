@@ -24,14 +24,18 @@ The script starts a fresh simulator. It checks the generated identity
 route image and the four `merged_v2` banks against the existing
 [exp-025 pins](../scripts/gen_golden_lif_vectors.py) (Spikenaut-SNN
 `6965e12a`). The reference uses `soc_reference.run_fixture` with
-`base_tick=1, ticks_per_frame=1`. Learning stays off (switches `1234` hex).
+`base_tick=1, ticks_per_frame=1`. Learning stays off (SW14 low). The
+switch word is `1234` hex except during the SW0 observation test.
 The bench fails on a RAM write.
 
 Both runs start at logical tick zero. Schedule 0 sends contiguous bytes.
 Schedule 1 adds 3,000 clocks between ordinary bytes and waits
 `200000 + 193 * tick` clocks before each step's traffic. Both must match
 the same 16 signed Q8.8 potentials, spike bitmap and aux at **each** tick.
-The test also injects malformed, truncated and overlapping requests.
+The test also injects malformed, truncated and overlapping requests. At
+tick 3, OBSERVE first repeats the entire ADVANCE payload. The bench then
+flips SW0, requests another OBSERVE and restores SW0 during the header.
+Only aux changes to `1235` in that reply. Neither read consumes a lane.
 
 | Tick | Event | Expected spike word (hex) |
 | --- | --- | --- |
@@ -62,13 +66,21 @@ Integers are big-endian. OBSERVE and ADVANCE append exactly one ordinary
 Keep the header separate when decoding v3. Use the returned tick as the
 fabric index within the current reset epoch.
 
+As in [v3](host-soc-e2e.md#response--soc--host-36-bytes), the serializer
+samples the two-stage synchronized switch bus (`sw_sync_1`) at each
+`frame_send` and holds it through transmission. ADVANCE samples at sweep
+completion. OBSERVE samples again when the command is accepted. At the same
+tick, bytes 0–33 of the payload (potentials and spikes) stay fixed. All 36
+bytes match only if the synchronized switch word also matches at both
+sampling edges. Bytes 34–35 carry this word even at tick zero.
+
 | Operation | Effect |
 | --- | --- |
 | 01 ENTER | Accept only outside replay with no pending stimulus, armed response, pending write, learning or TX in progress. Reset and pause at tick 0. |
 | 02 RESET | Stay paused, discard pending lanes and start a new epoch at 0. |
 | AA stage | Send a normal 33-byte v3 stimulus instead of an FE command. Acknowledge with op AA at the unchanged tick. One pending frame maximum. |
 | 03 ADVANCE | Consume the lowest pending nonzero lane through AER, or leak once for no input, an empty frame or a dropped route. Return the committed tick and snapshot. Reject advances at FFFFFFFF until reset. |
-| 04 OBSERVE | Read the last committed snapshot without consuming a lane or incrementing the tick. |
+| 04 OBSERVE | Read the last committed neural state and sample aux again without consuming a lane or incrementing the tick. |
 | 05 EXIT | Reset, acknowledge tick 0 and resume the divider. First free enable follows 100,000 clocks after the exit reset edge. |
 
 ENTER, RESET and EXIT clear the divider, tick count, pending mask, route
@@ -102,7 +114,7 @@ sim  > A7 01 03 00 00 00 01
        0134 0133 0134 0133 0135 0135 FF00 FF00
        FF00 FF00 0134 0134 0139 013C 013C 0139 0000 1234
 host > A5 FE 01 04 FB                         OBSERVE
-sim  > A7 01 04 00 00 00 01 (same 36 bytes)
+sim  > A7 01 04 00 00 00 01 (same 36 bytes with switches still at 1234)
 host > A5 FE 01 02 FD                         RESET
 sim  > A7 01 02 00 00 00 00
 host > A5 FE 01 05 FA                         EXIT

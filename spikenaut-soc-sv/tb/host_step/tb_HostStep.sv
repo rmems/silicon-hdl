@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // tb_HostStep.sv
 // Canonical source: spikenaut-soc-sv/tb/host_step
-// Run via python3 scripts/test_host_step.py. Only the UART pins and BTNC
+// Run via python3 scripts/test_host_step.py. Only UART, switches and BTNC
 // drive the DUT. White-box checks supplement the independent wire trace.
 `timescale 1ns/1ps
 module tb_HostStep;
@@ -9,19 +9,26 @@ module tb_HostStep;
     localparam int PERIOD = 100_000;
     localparam logic [7:0] ENTER = 1, RESET = 2, ADVANCE = 3, OBSERVE = 4, EXIT = 5;
     localparam logic [15:0] SWITCHES = 16'h1234; // SW14 learning off
+    localparam logic [15:0] SW0_FLIPPED = SWITCHES ^ 16'h0001;
+    logic [15:0] switches = SWITCHES;
     logic clk = 0, button = 1, rx = 1;
     logic tx;
     logic [15:0] leds;
     spikenaut_soc_basys3_top dut (
-        .clk, .rst_n(button), .uart_rx(rx), .uart_tx(tx), .sw(SWITCHES), .led(leds)
+        .clk, .rst_n(button), .uart_rx(rx), .uart_tx(tx), .sw(switches), .led(leds)
     );
     always #5 clk = ~clk;
 
     int cycles, commits, launches;
-    time exit_time;
+    time exit_time = 0;
+    time first_exit_step = 0;
     always @(posedge clk)
         if (dut.replay_reset && dut.replay_cmd == EXIT)
             exit_time = $time;
+    // Capture even an early pulse while the main thread waits for the ACK.
+    always @(posedge dut.step_en)
+        if (exit_time != 0 && first_exit_step == 0)
+            first_exit_step = $time;
     logic [271:0] frozen;
     always @(negedge clk) begin
         cycles++;
@@ -94,7 +101,8 @@ module tb_HostStep;
     endtask
 
     logic [287:0] snapshot;
-    task automatic expect_ack(input logic [7:0] op, input int tick);
+    task automatic expect_ack(input logic [7:0] op, input int tick,
+                              input logic [15:0] expected_aux = SWITCHES);
         logic [55:0] header;
         int size;
         size = (op == ADVANCE || op == OBSERVE) ? 43 : 7;
@@ -111,8 +119,9 @@ module tb_HostStep;
         if (size == 43) begin
             for (int i = 0; i < 36; i++)
                 snapshot[287-i*8 -: 8] = wire_bytes[consumed+7+i];
-            if (snapshot[15:0] !== SWITCHES)
-                $fatal(1, "v3 aux changed");
+            if (snapshot[15:0] !== expected_aux)
+                $fatal(1, "op %h tick %0d: expected aux %h, got %h",
+                       op, tick, expected_aux, snapshot[15:0]);
         end
         consumed += size;
     endtask
@@ -172,7 +181,18 @@ module tb_HostStep;
                 control(OBSERVE, gap);
                 expect_ack(OBSERVE, tick);
                 if (snapshot !== prior)
-                    $fatal(1, "OBSERVE changed the snapshot");
+                    $fatal(1, "OBSERVE changed the snapshot with stable switches");
+
+                // Change SW0 between snapshots. Restore it after the first
+                // header byte so sampling aux late at TX would also fail.
+                switches = SW0_FLIPPED;
+                control(OBSERVE, gap);
+                wait (captured > consumed);
+                @(negedge clk);
+                switches = SWITCHES;
+                expect_ack(OBSERVE, tick, SW0_FLIPPED);
+                if (snapshot[287:16] !== prior[287:16])
+                    $fatal(1, "switch change altered committed neural state");
             end
         end
         if (dut.pending_lane_mask !== 16'h0004)
@@ -212,9 +232,10 @@ module tb_HostStep;
         expect_ack(EXIT, 0);
         if (dut.replay_mode || dut.stimuli_pending || dut.membrane_potentials !== '0)
             $fatal(1, "EXIT must clear pending work and leave replay");
-        @(posedge dut.step_en);
-        if ($time - exit_time != PERIOD * 10)
-            $fatal(1, "free-running divider did not resume");
+        wait (first_exit_step != 0);
+        if (first_exit_step - exit_time != PERIOD * 10)
+            $fatal(1, "first step after EXIT at %0t, expected %0t",
+                   first_exit_step, exit_time + PERIOD * 10);
         $display("TB_HOST_STEP: ALL TESTS PASSED");
         $finish;
     end
