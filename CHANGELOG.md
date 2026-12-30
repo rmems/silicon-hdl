@@ -35,6 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   end to end (learn off -> no `WeightRam` writes from STDP), routed
   pre-column capture -> `StdpWriteback` -> `u_wram` LTP write while the LIF
   PE is idle, and a host `0xA5` write held while `stdp_busy`.
+
+- #54 exact-value host session, runnable on a board or on the RTL. `scripts/
+  host_e2e_check.py` requires exactly 36 bytes, a switch echo, and the bank's exact
+  potentials and spike flags on all 16 lanes, plus runtime writes and AER routes
+  changing the computation as predicted. `spikenaut-soc-sv/tb/cosim_uart_pty.cpp`
+  and `scripts/cosim_host_e2e.sh` run it, and optionally the real silicon-bridge
+  crate, against the real SoC top over a PTY; CI runs the checker this way.
+  The physical Basys 3 UART session remains pending.
 - RM-259 / #71 bounded AER route-table consumer for the Basys 3 SoC.
   - New canonical AerRouteTable in lib_synapse: 16 x 16-bit aer-route-v1
     entries, four-bit ready/valid source and result, one event in flight,

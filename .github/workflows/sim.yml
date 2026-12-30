@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Verilator
-        run: sudo apt-get update && sudo apt-get install -y verilator
+        run: sudo apt-get update && sudo apt-get install -y verilator python3-serial
 
       - name: Run tb_LifNeuron
         run: |
@@ -310,3 +310,10 @@ jobs:
             testdata/supervisor_parity/expected_trace.json \
             testdata/supervisor_parity/observed.json \
             -o testdata/supervisor_parity/parity_report.json
+
+      - name: Run host E2E co-sim
+        run: |
+          # #54: scripts/host_e2e_check.py against the real SoC top over a PTY,
+          # serialized at the true bit period. Exact potentials and spike flags
+          # for all 16 lanes; a simulation, so it says nothing about a board.
+          bash scripts/cosim_host_e2e.sh

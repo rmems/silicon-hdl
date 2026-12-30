@@ -1,0 +1,510 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Offline gate for ``scripts/host_e2e_check.py`` (#54).
+
+The checker's whole value is that it can *fail*. ``FakeSoc`` here is a host-side
+model of the frame behaviour, and each ``Broken*`` subclass reintroduces one
+specific fault; the session must fail on every one of them. The one that matters
+most is ``SilentZerosPeer``: a 36-byte all-zero reply, which is exactly what the
+crate's own smoke accepts and what "any serial device" could produce.
+
+These run without pyserial or a port. The same checker runs against the real RTL
+in ``scripts/cosim_host_e2e.sh``; this file is why a false PASS there would be
+noticed.
+"""
+
+from __future__ import annotations
+
+import json
+import struct
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import host_e2e_check as check  # noqa: E402
+import q88  # noqa: E402
+
+GOLDEN_DIR = REPO_ROOT / "spikenaut-core-sv" / "mem" / "golden"
+
+SWITCHES = 0xAA5A
+NEURONS = check.NUM_NEURONS
+
+
+def shipped_bank() -> check.Bank:
+    return check.Bank.load(check.DEFAULT_WEIGHTS, check.DEFAULT_THRESHOLDS, check.DEFAULT_LEAKS)
+
+
+class FakeSoc:
+    """Model of the SoC's externally visible frame behaviour."""
+
+    def __init__(self, sw: int = SWITCHES) -> None:
+        self.bank = shipped_bank()
+        self.routes = [check.ROUTE_VALID | check.ROUTE_TERMINAL | i for i in range(NEURONS)]
+        self.sw = sw
+        self.rx = bytearray()
+        self.tx = bytearray()
+        self.closed = False
+
+    # --- the pyserial surface the session uses ---
+    def write(self, data: bytes) -> int:
+        self.rx += data
+        self._consume()
+        return len(data)
+
+    def read(self, size: int) -> bytes:
+        out = bytes(self.tx[:size])
+        del self.tx[:size]
+        return out
+
+    def flush(self) -> None:
+        pass
+
+    def reset_input_buffer(self) -> None:
+        self.tx.clear()
+
+    def close(self) -> None:
+        self.closed = True
+
+    # --- model ---
+    def _consume(self) -> None:
+        while self.rx:
+            sync = self.rx[0]
+            if sync == check.STIMULUS_SYNC and len(self.rx) >= check.REQUEST_BYTES:
+                words = struct.unpack(f">{NEURONS}H", bytes(self.rx[1 : check.REQUEST_BYTES]))
+                del self.rx[: check.REQUEST_BYTES]
+                self.tx += self.respond(words)
+            elif sync == check.WRITE_SYNC and len(self.rx) >= 5:
+                frame = bytes(self.rx[:5])
+                del self.rx[:5]
+                self.apply_write(frame[1], frame[2], struct.unpack(">H", frame[3:5])[0])
+            else:
+                return
+
+    def apply_write(self, target: int, addr: int, data: int) -> None:
+        if target == check.TARGET_WEIGHT:
+            self.bank.weights[addr] = q88.hex_to_raw(f"{data:04X}")
+        elif target == check.TARGET_THRESHOLD:
+            self.bank.thresholds[addr] = q88.hex_to_raw(f"{data:04X}")
+        elif target == check.TARGET_ROUTE:
+            self.routes[addr] = data
+
+    def resolve(self, source: int) -> int | None:
+        addr = source
+        for _ in range(4):
+            entry = self.routes[addr]
+            if not entry & check.ROUTE_VALID:
+                return None
+            addr = entry & 0xF
+            if entry & check.ROUTE_TERMINAL:
+                return addr
+        return None
+
+    def select_column(self, words) -> tuple[int | None, ...] | None:
+        return tuple(self.resolve(i) for i, word in enumerate(words) if word) or None
+
+    def respond(self, words) -> bytes:
+        potentials, spike_word = self.bank.expect(self.select_column(words))
+        return self.encode(potentials, spike_word)
+
+    def encode(self, potentials, spike_word: int) -> bytes:
+        return struct.pack(
+            f">{NEURONS}h2H", *potentials, spike_word, self.sw
+        )
+
+
+class SilentZerosPeer(FakeSoc):
+    """Any serial device that answers 36 zero bytes: what the crate's smoke accepts."""
+
+    def respond(self, words) -> bytes:
+        return bytes(check.RESPONSE_BYTES)
+
+
+class Extra37thByte(FakeSoc):
+    def respond(self, words) -> bytes:
+        return super().respond(words) + b"\x00"
+
+
+class ShortFrame(FakeSoc):
+    def respond(self, words) -> bytes:
+        return super().respond(words)[:-1]
+
+
+class NeverAnswers(FakeSoc):
+    def respond(self, words) -> bytes:
+        return b""
+
+
+class ByteSwappedWords(FakeSoc):
+    def encode(self, potentials, spike_word: int) -> bytes:
+        return struct.pack(f"<{NEURONS}h", *potentials) + struct.pack(">2H", spike_word, self.sw)
+
+
+class ReversedLanes(FakeSoc):
+    def encode(self, potentials, spike_word: int) -> bytes:
+        return super().encode(list(reversed(potentials)), spike_word)
+
+
+class MirroredSpikeBits(FakeSoc):
+    def encode(self, potentials, spike_word: int) -> bytes:
+        return super().encode(potentials, int(f"{spike_word:016b}"[::-1], 2))
+
+
+class HighestLaneWins(FakeSoc):
+    def select_column(self, words) -> int | None:
+        lane = next((i for i in reversed(range(NEURONS)) if words[i]), None)
+        return None if lane is None else self.resolve(lane)
+
+
+class SyncByteResyncs(FakeSoc):
+    """Treats a 0xAA payload word as if it were not data."""
+
+    def respond(self, words) -> bytes:
+        if 0xAAA5 in words:
+            return self.encode([0] * NEURONS, 0)
+        return super().respond(words)
+
+
+class WeightWritesIgnored(FakeSoc):
+    def apply_write(self, target: int, addr: int, data: int) -> None:
+        if target != check.TARGET_WEIGHT:
+            super().apply_write(target, addr, data)
+
+
+class ThresholdWritesIgnored(FakeSoc):
+    def apply_write(self, target: int, addr: int, data: int) -> None:
+        if target != check.TARGET_THRESHOLD:
+            super().apply_write(target, addr, data)
+
+
+class RoutesIgnored(FakeSoc):
+    def resolve(self, source: int) -> int | None:
+        return source
+
+
+class InvalidRouteStaysSilent(FakeSoc):
+    """A route fault must still answer; the fixed frame contract has no error reply."""
+
+    def respond(self, words) -> bytes:
+        lane = next((i for i, word in enumerate(words) if word), None)
+        if lane is not None and self.resolve(lane) is None:
+            return b""
+        return super().respond(words)
+
+
+class LeakyMembrane(FakeSoc):
+    """Potentials one LSB off on one neuron: the smallest possible value error."""
+
+    def encode(self, potentials, spike_word: int) -> bytes:
+        return super().encode([potentials[0] + 1, *potentials[1:]], spike_word)
+
+
+class PortDropsMidRun(FakeSoc):
+    def __init__(self) -> None:
+        super().__init__()
+        self.writes = 0
+
+    def write(self, data: bytes) -> int:
+        self.writes += 1
+        if self.writes > 5:
+            raise OSError("device disconnected")
+        return super().write(data)
+
+
+def session_for(port, *, sw: int = SWITCHES, timeout_s: float = 0.02) -> check.Session:
+    return check.Session(port, shipped_bank(), sw, timeout_s=timeout_s, quiet_s=0.0)
+
+
+@pytest.fixture(autouse=True)
+def no_settle_wait(monkeypatch):
+    # The fake has no membranes to wait for; the wait itself has its own test.
+    monkeypatch.setattr(check.Session, "_settle", lambda self: None)
+
+
+def run_session(port, **kwargs) -> check.Session:
+    session = session_for(port, **kwargs)
+    session.run(soak=4, hold_fault_s=0.0)
+    return session
+
+
+def test_correct_soc_passes_every_scenario():
+    session = run_session(FakeSoc())
+    assert session.in_sync
+    assert [r.name for r in session.results if r.failures] == []
+    names = {r.name for r in session.results}
+    assert {f"lane_{i}" for i in range(NEURONS)} <= names
+    assert {
+        "no_input_baseline",
+        "sync_valued_payload",
+        "multi_lane_drain",
+        "weight_write_applies",
+        "threshold_write_applies",
+        "route_multihop",
+        "route_invalid_is_no_input",
+    } <= names
+
+
+@pytest.mark.parametrize(
+    "soc_type, failing_scenario",
+    [
+        (SilentZerosPeer, "no_input_baseline"),
+        (Extra37thByte, "no_input_baseline"),
+        (ShortFrame, "no_input_baseline"),
+        (NeverAnswers, "no_input_baseline"),
+        (ByteSwappedWords, "lane_0"),
+        (ReversedLanes, "lane_0"),
+        (MirroredSpikeBits, "lane_1"),
+        (HighestLaneWins, "multi_lane_drain"),
+        (SyncByteResyncs, "sync_valued_payload"),
+        (WeightWritesIgnored, "weight_write_applies"),
+        (ThresholdWritesIgnored, "threshold_write_applies"),
+        (RoutesIgnored, "route_multihop"),
+        (InvalidRouteStaysSilent, "route_invalid_is_no_input"),
+        (LeakyMembrane, "lane_0"),
+    ],
+)
+def test_each_fault_fails_the_session_where_expected(soc_type, failing_scenario):
+    session = run_session(soc_type())
+    assert failing_scenario in {r.name for r in session.results if r.failures}
+
+
+@pytest.mark.parametrize("soc_type", [Extra37thByte, ShortFrame, NeverAnswers])
+def test_a_length_fault_stops_the_session_instead_of_cascading(soc_type):
+    session = run_session(soc_type())
+    assert not session.in_sync
+    assert len(session.results) == 1
+
+
+def test_wrong_switch_pattern_fails_on_every_exchange():
+    session = run_session(FakeSoc(sw=0x1234))
+    assert all(r.failures for r in session.results)
+
+
+def test_sw14_high_on_the_wire_is_called_out():
+    # Reachable even with a valid --expect-sw: the operator flips SW14 mid-run.
+    session = run_session(FakeSoc(sw=SWITCHES | 1 << check.SW_LEARN_BIT))
+    assert any("STDP" in failure for r in session.results for failure in r.failures)
+
+
+def test_session_restores_everything_it_wrote():
+    soc = FakeSoc()
+    pristine = FakeSoc()
+    run_session(soc)
+    assert soc.bank.weights == pristine.bank.weights
+    assert soc.bank.thresholds == pristine.bank.thresholds
+    assert soc.routes == pristine.routes
+
+
+def test_writes_are_restored_even_when_a_scenario_raises(monkeypatch):
+    soc = FakeSoc()
+    session = session_for(soc)
+    pristine_routes = list(soc.routes)
+    original = session.exchange
+
+    def explode_on_multihop(name, *args, **kwargs):
+        if name == "route_multihop":
+            raise OSError("boom")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(session, "exchange", explode_on_multihop)
+    with pytest.raises(OSError):
+        session.run(soak=0, hold_fault_s=0.0)
+    assert soc.routes == pristine_routes
+
+
+def test_stale_bytes_are_not_mistaken_for_the_next_reply():
+    soc = FakeSoc()
+    soc.tx += b"\xEE" * 7
+    session = run_session(soc)
+    assert [r.name for r in session.results if r.failures] == []
+
+
+def test_settle_runs_before_every_exchange(monkeypatch):
+    calls = []
+    monkeypatch.setattr(check.Session, "_settle", lambda self: calls.append(1))
+    session = run_session(FakeSoc())
+    assert len(calls) == len(session.results)
+
+
+def test_settle_covers_the_slowest_return_to_rest():
+    bank = shipped_bank()
+    ticks_to_rest = NEURONS * max(abs(w) for w in bank.weights) / min(bank.leaks)
+    assert bank.settle_s() > ticks_to_rest * check.TICK_S
+
+
+@pytest.mark.parametrize("field", ["leaks", "thresholds"])
+@pytest.mark.parametrize("bad_word", [0, -1])
+def test_bank_that_breaks_the_at_rest_premise_is_refused(tmp_path, field, bad_word):
+    bank = shipped_bank()
+    getattr(bank, field)[3] = bad_word
+    for name in ("weights", "thresholds", "leaks"):
+        q88.write_mem(tmp_path / f"{name}.mem", getattr(bank, name))
+    with pytest.raises(ValueError, match="positive"):
+        check.Bank.load(
+            tmp_path / "weights.mem", tmp_path / "thresholds.mem", tmp_path / "leaks.mem"
+        )
+
+
+@pytest.mark.parametrize(
+    "field, count", [("weights", 255), ("thresholds", 15), ("leaks", 17)]
+)
+def test_bank_with_the_wrong_geometry_is_refused(tmp_path, field, count):
+    bank = shipped_bank()
+    words = getattr(bank, field)
+    setattr(bank, field, (words * 2)[:count])
+    for name in ("weights", "thresholds", "leaks"):
+        q88.write_mem(tmp_path / f"{name}.mem", getattr(bank, name))
+    with pytest.raises(ValueError, match="expected"):
+        check.Bank.load(
+            tmp_path / "weights.mem", tmp_path / "thresholds.mem", tmp_path / "leaks.mem"
+        )
+
+
+def test_expect_matches_hand_worked_bank_words():
+    bank = shipped_bank()
+    potentials, spike_word = bank.expect(0)
+    assert potentials[0] == 0x0134  # below threshold 0x019A
+    assert potentials[6] == -256  # Dale-I 0xFF00
+    assert spike_word == 0
+    assert bank.expect(1)[1] == 0x0100  # neuron 8 fires on column 1
+    assert bank.expect(2)[1] == 0x000A  # neurons 1 and 3 on column 2
+    assert bank.expect(None) == ([0] * NEURONS, 0)
+
+
+def test_codec_agrees_with_the_golden_frame_vectors():
+    """Ties this checker to the wire contract tb_SocFrameGolden pins on the RTL."""
+    count = q88.read_words(GOLDEN_DIR / "frame_golden_count.mem")[0]
+    host_tx = bytes(q88.read_bytes(GOLDEN_DIR / "frame_golden_host_tx.mem"))
+    soc_rx = bytes(q88.read_bytes(GOLDEN_DIR / "frame_golden_soc_rx.mem"))
+    stimuli = q88.read_words(GOLDEN_DIR / "frame_golden_stimuli.mem")
+    potentials = q88.read_mem(GOLDEN_DIR / "frame_golden_potentials.mem")
+    spikes = q88.read_words(GOLDEN_DIR / "frame_golden_spikes.mem")
+    aux = q88.read_words(GOLDEN_DIR / "frame_golden_aux.mem")
+
+    for case in range(count):
+        request = check.encode_request(stimuli[case * NEURONS : (case + 1) * NEURONS])
+        start = case * check.REQUEST_BYTES
+        assert request == host_tx[start : start + check.REQUEST_BYTES]
+
+        start = case * check.RESPONSE_BYTES
+        response = check.decode_response(soc_rx[start : start + check.RESPONSE_BYTES])
+        assert list(response.potentials) == potentials[case * NEURONS : (case + 1) * NEURONS]
+        assert response.spike_word == spikes[case]
+        assert response.aux == aux[case]
+
+
+def test_encode_helpers_guard_their_shapes():
+    assert len(check.encode_request([0] * NEURONS)) == check.REQUEST_BYTES
+    with pytest.raises(ValueError):
+        check.encode_request([0] * (NEURONS - 1))
+    assert check.encode_write(check.TARGET_WEIGHT, 5, -1) == bytes([0xA5, 0, 5, 0xFF, 0xFF])
+    with pytest.raises(ValueError):
+        check.decode_response(bytes(check.RESPONSE_BYTES - 1))
+    assert check.lane_request(3)[3] == 0x0100
+
+
+# --- main(): argument handling, exit codes, evidence ---
+
+
+BASE_ARGS = ["--target", "cosim", "--port", "fake", "--expect-sw", hex(SWITCHES)]
+FAST_ARGS = ["--timeout-s", "0.02", "--quiet-s", "0", "--soak", "1"]
+
+
+def use_port(monkeypatch, port) -> None:
+    monkeypatch.setattr(check, "open_serial", lambda name, baud: port)
+
+
+def test_main_passes_and_records_evidence(monkeypatch, tmp_path, capsys):
+    soc = FakeSoc()
+    use_port(monkeypatch, soc)
+    evidence = tmp_path / "evidence.json"
+    assert check.main(BASE_ARGS + FAST_ARGS + ["--json", str(evidence)]) == check.EXIT_PASS
+    assert capsys.readouterr().out.startswith("PASS: host E2E target=cosim port=fake")
+    assert soc.closed
+
+    record = json.loads(evidence.read_text())
+    assert record["target"] == "cosim"
+    assert record["result"] == "PASS"
+    assert record["expect_sw"] == "0xAA5A"
+    assert record["weights_sha256"] == q88.content_digest(check.DEFAULT_WEIGHTS)
+    assert all(not s["failures"] for s in record["scenarios"])
+    first = record["scenarios"][0]
+    assert first["name"] == "no_input_baseline"
+    assert len(bytes.fromhex(first["response"])) == check.RESPONSE_BYTES
+
+
+def test_main_fails_a_peer_the_crate_smoke_would_accept(monkeypatch, tmp_path, capsys):
+    use_port(monkeypatch, SilentZerosPeer())
+    evidence = tmp_path / "evidence.json"
+    assert check.main(BASE_ARGS + FAST_ARGS + ["--json", str(evidence)]) == check.EXIT_FAIL
+    assert capsys.readouterr().out.startswith("FAIL:")
+    assert json.loads(evidence.read_text())["result"] == "FAIL"
+
+
+def test_main_reports_a_dropped_port_as_a_failed_session(monkeypatch, capsys):
+    soc = PortDropsMidRun()
+    use_port(monkeypatch, soc)
+    assert check.main(BASE_ARGS + FAST_ARGS) == check.EXIT_FAIL
+    assert "device disconnected" in capsys.readouterr().out
+    assert soc.closed
+
+
+def test_main_reports_an_unopenable_port_as_a_setup_error(monkeypatch, capsys):
+    def refuse(name, baud):
+        raise OSError("no such device")
+
+    monkeypatch.setattr(check, "open_serial", refuse)
+    assert check.main(BASE_ARGS + FAST_ARGS) == check.EXIT_USAGE
+    assert "no such device" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--port", "p", "--expect-sw", "0x1"],  # --target is required
+        ["--target", "lab", "--port", "p", "--expect-sw", "0x1"],
+        ["--target", "basys3", "--expect-sw", "0x1"],  # never auto-probes
+        ["--target", "basys3", "--port", "p"],  # the liveness proof is mandatory
+        ["--target", "basys3", "--port", "p", "--expect-sw", "0x10000"],
+        ["--target", "basys3", "--port", "p", "--expect-sw", "0x4000"],  # SW14 high
+    ],
+)
+def test_unusable_arguments_are_rejected(argv):
+    with pytest.raises(SystemExit) as excinfo:
+        check.parse_args(argv)
+    assert excinfo.value.code == check.EXIT_USAGE
+
+
+def test_real_port_open_uses_pyserial_without_flow_control(monkeypatch):
+    opened = {}
+
+    class FakeSerialModule:
+        @staticmethod
+        def Serial(port, baud, **kwargs):
+            opened.update(port=port, baud=baud, **kwargs)
+            return "handle"
+
+    monkeypatch.setitem(sys.modules, "serial", FakeSerialModule)
+    assert check.open_serial("COM7", 115200) == "handle"
+    assert opened["port"] == "COM7" and opened["baud"] == 115200
+    assert not (opened["rtscts"] or opened["dsrdtr"] or opened["xonxoff"])
+
+
+def test_git_head_falls_back_when_git_is_unavailable(monkeypatch):
+    def no_git(*args, **kwargs):
+        raise OSError("git not found")
+
+    monkeypatch.setattr(check.subprocess, "run", no_git)
+    assert check.git_head() == "unknown"
+
+
+def test_read_gives_up_at_the_deadline_on_a_partial_frame():
+    soc = FakeSoc()
+    soc.tx += b"\x01\x02\x03"
+    session = session_for(soc, timeout_s=0.01)
+    started = time.monotonic()
+    assert session._read_until_quiet() == b"\x01\x02\x03"
+    assert time.monotonic() - started < 1.0

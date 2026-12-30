@@ -149,6 +149,7 @@ Notes for editing it:
 ```bash
 vivado -mode batch -source scripts/build_soc.tcl   # synth + implement + write bitstream for Basys 3
 vivado -mode batch -source scripts/sim_core.tcl     # all core unit testbenches
+vivado -mode batch -source scripts/program_basys3.tcl  # JTAG-program a connected Basys 3
 ```
 
 `scripts/build_soc.tcl` hardcodes its register-transfer-level (RTL) source-file lists. When you
@@ -207,6 +208,22 @@ values the Rust host hardcodes.
 These vectors pin **framing only** — byte count, byte order, lane order, spike bit order, and
 signedness. What the network computes is pinned by the GH#66 goldens above. Full byte layout,
 case table, and the board-in-loop runbook: [`docs/host-soc-e2e.md`](docs/host-soc-e2e.md).
+
+### Host E2E session (GH#54)
+
+`scripts/host_e2e_check.py` runs an exact-value session over a serial port: all 16 lanes,
+checked against the bank through `scripts/lif_reference.py`. `scripts/cosim_host_e2e.sh` runs it
+against the real SoC top through `spikenaut-soc-sv/tb/cosim_uart_pty.cpp`, a PTY harness.
+Linux only; needs `pyserial`.
+
+```bash
+bash scripts/cosim_host_e2e.sh
+SILICON_BRIDGE_DIR=../silicon-bridge bash scripts/cosim_host_e2e.sh   # adds the real crate
+```
+
+A co-sim PASS is never board evidence, and `--target` records which one a run was. The board
+session is Runbook B in [`docs/host-soc-e2e.md`](docs/host-soc-e2e.md); log results in
+[`docs/phase-c-board-smoke.md`](docs/phase-c-board-smoke.md).
 
 ## Architecture notes
 

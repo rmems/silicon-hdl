@@ -321,6 +321,16 @@ else
   record "verilator/tb_SocParity+compare" "FAIL"
 fi
 
+echo ""
+echo "=== Host E2E co-sim ==="
+# #54: the exact-value host session against the real SoC top over a PTY. Needs
+# pyserial (requirements-dev.txt). Set SILICON_BRIDGE_DIR to add the real crate.
+if bash scripts/cosim_host_e2e.sh; then
+  record "cosim/host_e2e" "PASS"
+else
+  record "cosim/host_e2e" "FAIL"
+fi
+
 if [[ "$RUN_VIVADO" -eq 1 ]]; then
   echo ""
   if ! command -v vivado >/dev/null 2>&1; then

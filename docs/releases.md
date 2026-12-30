@@ -1,5 +1,4 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
-<!-- Last updated: 2026-09-14 -->
 
 # Releases and GitHub tags
 
@@ -38,15 +37,14 @@ How `silicon-hdl` versions are published under **[`rmems/silicon-hdl`](https://g
 
 ## Cutting a release (checklist)
 
-Generic template — replace `vX.Y.Z` with the version in `CHANGELOG.md`. For the
-F0+F1+F2 demo-complete cut, use the **After merging** section below rather than
-this template (do not mint `v0.2.0` until that gate).
+Generic template — replace `vX.Y.Z` with the version in `CHANGELOG.md. See the
+published v0.2.0 cut below for the scope of that release.
 
 ```bash
 # 1. main is green; CHANGELOG has a version section for this cut
 git checkout main && git pull --ff-only
 
-# 2. Annotated tag (placeholder — not the live v0.2.0 cut)
+# 2. Annotated tag
 git tag -a vX.Y.Z -m "vX.Y.Z: <changelog title>"
 
 # 3. Push tag and create GitHub Release
@@ -66,43 +64,17 @@ gh release create vX.Y.Z --target main --generate-notes
 Paste or attach the matching `CHANGELOG.md` section separately when you want that
 text as the release body.
 
-## After merging the #69 CHANGELOG PR (human: Raul)
+## Published v0.2.0 cut
 
-Do this on `main` only, after the #69 PR is merged with Verilator + Deduplication
-Guardian green on that PR (Guardian does not run on `push` to `main`; Verilator
-does). Do **not** tag from the docs branch. Prefer this changelog body over
-`--generate-notes`: the notes must keep STDP writeback, AER, FPGA↔Julia parity,
-Stage-1 axons, and board UART sessions **out** of the demo-complete claim.
-
-```bash
-git checkout main && git pull --ff-only
-git log -1 --oneline   # merge commit of the #69 CHANGELOG PR; descendant of ba5d521
-
-git tag -a v0.2.0 -m "v0.2.0: F0+F1+F2 demo-complete (epic #54 / #69)"
-git push origin v0.2.0
-
-gh release create v0.2.0 --target main \
-  --title "v0.2.0 — demo-complete F0+F1+F2" \
-  --notes-file - <<'EOF'
-F0+F1+F2 demo-complete for epic https://github.com/rmems/silicon-hdl/issues/54.
-
-Honest scope is in CHANGELOG.md [0.2.0]: signed Dale E/I LIF, output-class LEDs
-(status_word[15:13], FRAME_BYTES stays 36), golden f32→Q8.8→Verilator, SiliconBridge
-Verilator 36-byte E2E (not a board UART session), Phase C heartbeat smoke, README
-maturity table, signed .mem encoder.
-
-Not claimed: STDP writeback (#70), AER (#71), FPGA↔Julia parity, Stage-1 axons,
-inventing weights, UART host session on the board.
-
-EOF
-```
+[GitHub Release v0.2.0](https://github.com/rmems/silicon-hdl/releases/tag/v0.2.0)
+was published on 2026-12-17. The tag points to `d45163f`, the #69 changelog
+merge on `main`. That revision includes the 16-neuron SoC, signed Q8.8
+vectors, UART framing tests, and the recorded Phase C heartbeat smoke.
+The physical UART host session remains pending under #54. STDP writeback
+and AER routing landed after this release revision.
 
 ## What not to do
 
-- Do not cut **`v0.2.0`** until the `#69` CHANGELOG PR is merged with Verilator +
-  Deduplication Guardian green on that PR (Guardian is a pre-merge `pull_request`
-  check; it does not run on the post-merge `main` commit). Parent epic:
-  [#54](https://github.com/rmems/silicon-hdl/issues/54).
 - Do not rewrite published release notes silently; ship a patch release if needed.
 - Do not tag from feature branches.
 - Do not auto-publish from free-runner CI or from a cloud agent.

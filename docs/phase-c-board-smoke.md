@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
-<!-- Last updated: 2026-09-13 -->
+<!-- Last updated: 2026-11-02 -->
 # Phase C: optional board-in-loop smoke (self-hosted only)
 
 Design stub for **Phase C** of the quality checkup epic. This document is intentional
@@ -43,6 +43,17 @@ Details of the 2026-09-13 run:
    repeatable/automated version would still need (label-gated workflow,
    UART smoke, runner labels).
 
+## UART host session log
+
+The LED heartbeat above is **not** a UART host session. That is the remaining
+board proof for epic [#54](https://github.com/rmems/silicon-hdl/issues/54) and
+[silicon-bridge#84](https://github.com/rmems/silicon-bridge/issues/84). Procedure:
+[`host-soc-e2e.md`](host-soc-e2e.md) Runbook B. A co-sim run never belongs here.
+
+| Date | silicon-hdl HEAD | silicon-bridge HEAD | Board / port / switches | `host_e2e_check.py` line | `uart_host_smoke` line | LD3 on invalid route |
+| --- | --- | --- | --- | --- | --- | --- |
+| — | — | — | **not yet recorded** | — | — | — |
+
 ## Goals
 
 - Optional smoke that programs a **Basys 3** from a known-good SoC bitstream and checks a
@@ -63,7 +74,7 @@ Details of the 2026-09-13 run:
 | --- | --- |
 | Basys 3 | Artix-7 `xc7a35tcpg236-1` |
 | Cable | USB JTAG (+ UART if UART smoke is enabled) |
-| Programmer | `openFPGALoader` **or** Vivado `hw_server` / hardware manager |
+| Programmer | `scripts/program_basys3.tcl` (Vivado `hw_server`) **or** `openFPGALoader` |
 | Bitstream | From `scripts/build_soc.tcl` (Phase B artifact or on-host rebuild) |
 | Runner labels | e.g. `self-hosted` plus a board label (`basys3` / `board` — TBD); align with #31 runner setup |
 
@@ -80,7 +91,7 @@ Details of the 2026-09-13 run:
    - Vivado hardware manager / `hw_server` Tcl program sequence.
 4. **Minimal smoke** (pick the smallest observable pass/fail):
    - LED: known pattern or static pin state after configuration.
-   - UART: optional byte exchange through the SiliconBridge path if cabling is present.
+   - UART: `scripts/host_e2e_check.py --target basys3` over the same USB cable.
 5. **Failure policy**:
    - Job fails only when board smoke was **explicitly requested** and the host was expected
      online; document skip/disable when the board is disconnected.
