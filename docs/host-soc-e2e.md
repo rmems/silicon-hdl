@@ -292,8 +292,10 @@ An empty frame gets one no-input tick. The checker requires positive leak and
 thresholds to guarantee a return to rest. The checker reads the original
 weight and threshold words with `0xA6` before overwriting either one.
 Custom banks must provide a threshold probe that changes a spike bit and
-three pairwise distinct replies for columns 0, 1, and 2. Column 3 must
-also produce a reply distinguishable from a dropped event. If a restore write
+distinct replies for columns 0 through 3, each distinguishable from all other
+destinations and from a dropped event. Use the freshly programmed identity
+route table. The stimulus replies check where a route delivers, while the
+protocol provides no way to read its stored encoding. If a restore write
 fails, the report names the affected target and addresses. Reprogram the test
 bitstream before another board run.
 

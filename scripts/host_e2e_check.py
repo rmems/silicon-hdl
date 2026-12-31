@@ -186,6 +186,10 @@ class ScenarioResult:
         return not self.failures
 
 
+class NoBytesWritten(OSError):
+    """The transport reported that it accepted none of a frame."""
+
+
 class Session:
     """One port, one bank, one list of results."""
 
@@ -197,6 +201,7 @@ class Session:
         self.quiet_s = quiet_s
         self.results: list[ScenarioResult] = []
         self.in_sync = True
+        self._transport_usable = True
 
     def _read_until_quiet(self, size: int = RESPONSE_BYTES) -> tuple[bytes, bool]:
         """Read one frame and detect excess bytes within the idle window."""
@@ -212,7 +217,7 @@ class Session:
                     wait_s = min(wait_s, max(0.0, last_rx + self.quiet_s - now))
                 if self.port.timeout != wait_s:
                     self.port.timeout = wait_s
-                chunk = self.port.read(size + 1 - len(buffer))
+                chunk = self.port.read(size - len(buffer) or 1)
                 now = time.monotonic()
                 if chunk:
                     buffer += chunk
@@ -222,35 +227,56 @@ class Session:
                 if not chunk and len(buffer) == size and last_rx + self.quiet_s <= min(now, deadline):
                     return bytes(buffer), True
             return bytes(buffer), False
+        except OSError:
+            self._transport_usable = False
+            raise
         finally:
-            if self.port.timeout != poll_s:
-                self.port.timeout = poll_s
+            if self._transport_usable and self.port.timeout != poll_s:
+                try:
+                    self.port.timeout = poll_s
+                except OSError:
+                    self._transport_usable = False
+                    raise
 
     def _settle(self) -> None:
         time.sleep(self.bank.settle_s())
 
+    def _send(self, frame: bytes) -> None:
+        try:
+            written = self.port.write(frame)
+            if written == len(frame):
+                self.port.flush()
+            elif written != 0:
+                raise OSError(f"partial UART write: {written} of {len(frame)} bytes")
+        except OSError:
+            self._transport_usable = False
+            raise
+        if written == 0:
+            raise NoBytesWritten("UART write accepted no bytes")
+
     def write(self, target: int, addr: int, data: int) -> None:
-        """Runtime write. Writes arm no response, so this only ever sends."""
-        self.port.write(encode_write(target, addr, data))
-        self.port.flush()
+        """Runtime write. Writes arm no response."""
+        self._send(encode_write(target, addr, data))
 
     def _restore(self, target: int, words: dict[int, int]) -> None:
-        pending = dict(words)
-        try:
-            for addr, word in words.items():
+        failed = []
+        for addr, word in words.items():
+            if not self._transport_usable:
+                failed.append(f"{addr} (not attempted: transport framing uncertain)")
+                continue
+            try:
                 self.write(target, addr, word)
-                del pending[addr]
-        except OSError as exc:
-            addresses = ", ".join(str(addr) for addr in pending)
+            except OSError as exc:
+                failed.append(f"{addr}: {exc}")
+        if failed:
             raise RuntimeError(
-                f"restore failed for RAM target {target}, addresses {addresses}: {exc}. "
+                f"restore failed for RAM target {target}, addresses {', '.join(failed)}. "
                 "Runtime configuration may still be changed. Reprogram the test bitstream."
-            ) from exc
+            )
 
     def _check_ram_word(self, target: int, addr: int, expected: int) -> None:
         request = bytes((READ_SYNC, target, addr, 0, 1))
-        self.port.write(request)
-        self.port.flush()
+        self._send(request)
         raw, quiet = self._read_until_quiet(len(request) + 2)
         if not quiet or raw[:len(request)] != request:
             raise RuntimeError(f"invalid RAM readback for target {target}, address {addr}")
@@ -266,8 +292,7 @@ class Session:
             return
         self._settle()
         request = encode_request(words)
-        self.port.write(request)
-        self.port.flush()
+        self._send(request)
         raw, quiet = self._read_until_quiet()
 
         result = ScenarioResult(name, request.hex(), raw.hex())
@@ -313,12 +338,13 @@ class Session:
         if any(not result.passed for result in self.results):
             return
 
-        # The fixed route probes need distinct observable replies to test writes.
-        replies = [self.bank.expect(lane) for lane in (0, 1, 2)]
-        if len({(tuple(potentials), spikes) for potentials, spikes in replies}) != 3:
-            raise ValueError("route probe needs pairwise distinct replies for columns 0, 1, and 2")
-        if self.bank.expect(3) == self.bank.expect(None):
-            raise ValueError("route fault probe needs an observable event on column 3")
+        # Route RAM has no readback. Reject banks where an overwritten source
+        # could alias another destination (or a drop) during the identity probe.
+        replies = [self.bank.expect(lane) for lane in range(NUM_NEURONS)]
+        replies.append(self.bank.expect(None))
+        for lane in (0, 1, 2, 3):
+            if replies.count(replies[lane]) != 1:
+                raise ValueError(f"route probe needs a distinct reply for column {lane}")
         threshold_probe = self._threshold_probe()
         self._weight_write_scenarios()
         if not self.in_sync:

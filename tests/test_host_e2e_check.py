@@ -337,6 +337,26 @@ def test_blocking_read_respects_deadline_and_quiet_window(monkeypatch, quiet_s, 
     assert peer.timeout == 0.01
 
 
+
+def test_buffered_frame_does_not_wait_for_byte_37(monkeypatch):
+    class BufferedPeer(FakeSoc):
+        now = 0.0
+
+        def read(self, size):
+            chunk = super().read(size)
+            if len(chunk) < size:
+                self.now += self.timeout
+            return chunk
+
+    peer = BufferedPeer()
+    peer.tx.extend(bytes(check.RESPONSE_BYTES))
+    monkeypatch.setattr(check.time, "monotonic", lambda: peer.now)
+    session = session_for(peer, timeout_s=0.008)
+    session.quiet_s = 0.001
+    assert session._read_until_quiet() == (bytes(check.RESPONSE_BYTES), True)
+    assert peer.now == pytest.approx(0.001)
+
+
 def test_sw14_high_on_the_wire_is_called_out():
     # Reachable even with a valid --expect-sw: the operator flips SW14 mid-run.
     session = run_session(FakeSoc(sw=SWITCHES | 1 << check.SW_LEARN_BIT))
@@ -379,13 +399,14 @@ def test_custom_bank_uses_observable_legal_probes():
 
 
 
-def test_identical_route_columns_reject_hidden_nonidentity_before_writes(monkeypatch):
+@pytest.mark.parametrize("alias", [1, 4])
+def test_identical_route_columns_reject_hidden_nonidentity_before_writes(monkeypatch, alias):
     soc = FakeSoc()
     session = session_for(soc)
     for bank in (soc.bank, session.bank):
         for row in range(NEURONS):
-            bank.weights[row * NEURONS + 1] = bank.weights[row * NEURONS]
-    soc.routes[0] = check.ROUTE_VALID | 1
+            bank.weights[row * NEURONS + alias] = bank.weights[row * NEURONS]
+    soc.routes[0] = check.route_identity(alias)
     writes = []
     original_write = soc.apply_write
 
@@ -394,10 +415,10 @@ def test_identical_route_columns_reject_hidden_nonidentity_before_writes(monkeyp
         original_write(*args)
 
     monkeypatch.setattr(soc, "apply_write", record_write)
-    with pytest.raises(ValueError, match="pairwise distinct"):
+    with pytest.raises(ValueError, match="distinct reply for column 0"):
         session.run(soak=0, hold_fault_s=0.0)
     assert writes == []
-    assert soc.routes[0] == check.ROUTE_VALID | 1
+    assert soc.routes[0] == check.route_identity(alias)
 
 
 @pytest.mark.parametrize(
@@ -418,6 +439,30 @@ def test_dropped_route_write_cannot_pass_without_soak(addr, word, scenario):
     session = session_for(DropsRouteWrite())
     session.run(soak=0, hold_fault_s=0.0)
     assert scenario in {r.name for r in session.results if r.failures}
+
+
+
+@pytest.mark.parametrize("recoverable", [True, False])
+def test_route_restore_continues_only_when_no_bytes_were_sent(recoverable):
+    class FailsFirstRestore(FakeSoc):
+        restore_addresses = []
+
+        def write(self, data):
+            if data[:2] == bytes((check.WRITE_SYNC, check.TARGET_ROUTE)):
+                addr = data[2]
+                if data == check.encode_write(check.TARGET_ROUTE, addr, check.route_identity(addr)):
+                    self.restore_addresses.append(addr)
+                    if addr == 0:
+                        if recoverable:
+                            return 0
+                        raise OSError("device disconnected")
+            return super().write(data)
+
+    peer = FailsFirstRestore()
+    with pytest.raises(RuntimeError, match="restore failed for RAM target 3, addresses 0"):
+        session_for(peer).run(soak=0, hold_fault_s=0)
+    assert peer.restore_addresses == ([2, 0, 1, 2] if recoverable else [2, 0])
+    assert peer.routes[1] == (check.route_identity(1) if recoverable else check.ROUTE_VALID | 2)
 
 
 def test_session_restores_everything_it_wrote():
