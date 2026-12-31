@@ -201,18 +201,30 @@ class Session:
     def _read_until_quiet(self, size: int = RESPONSE_BYTES) -> tuple[bytes, bool]:
         """Read one frame and detect excess bytes within the idle window."""
         buffer = bytearray()
-        deadline = time.monotonic() + self.timeout_s
-        last_rx = time.monotonic()
-        while True:
-            chunk = self.port.read(size + 1 - len(buffer))
-            now = time.monotonic()
-            if chunk:
-                buffer += chunk
-                last_rx = now
-            if len(buffer) > size or now >= deadline:
-                return bytes(buffer), False
-            if not chunk and len(buffer) == size and now - last_rx >= self.quiet_s:
-                return bytes(buffer), True
+        now = time.monotonic()
+        deadline = now + self.timeout_s
+        last_rx = now
+        poll_s = self.port.timeout
+        try:
+            while now < deadline:
+                wait_s = min(poll_s, deadline - now)
+                if len(buffer) == size:
+                    wait_s = min(wait_s, max(0.0, last_rx + self.quiet_s - now))
+                if self.port.timeout != wait_s:
+                    self.port.timeout = wait_s
+                chunk = self.port.read(size + 1 - len(buffer))
+                now = time.monotonic()
+                if chunk:
+                    buffer += chunk
+                    last_rx = now
+                if len(buffer) > size:
+                    break
+                if not chunk and len(buffer) == size and last_rx + self.quiet_s <= min(now, deadline):
+                    return bytes(buffer), True
+            return bytes(buffer), False
+        finally:
+            if self.port.timeout != poll_s:
+                self.port.timeout = poll_s
 
     def _settle(self) -> None:
         time.sleep(self.bank.settle_s())
@@ -221,6 +233,19 @@ class Session:
         """Runtime write. Writes arm no response, so this only ever sends."""
         self.port.write(encode_write(target, addr, data))
         self.port.flush()
+
+    def _restore(self, target: int, words: dict[int, int]) -> None:
+        pending = dict(words)
+        try:
+            for addr, word in words.items():
+                self.write(target, addr, word)
+                del pending[addr]
+        except OSError as exc:
+            addresses = ", ".join(str(addr) for addr in pending)
+            raise RuntimeError(
+                f"restore failed for RAM target {target}, addresses {addresses}: {exc}. "
+                "Runtime configuration may still be changed. Reprogram the test bitstream."
+            ) from exc
 
     def _check_ram_word(self, target: int, addr: int, expected: int) -> None:
         request = bytes((READ_SYNC, target, addr, 0, 1))
@@ -289,8 +314,9 @@ class Session:
             return
 
         # The fixed route probes need distinct observable replies to test writes.
-        if any(self.bank.expect(lane) == self.bank.expect(2) for lane in (0, 1)):
-            raise ValueError("route probe needs columns 0 and 1 to differ from column 2")
+        replies = [self.bank.expect(lane) for lane in (0, 1, 2)]
+        if len({(tuple(potentials), spikes) for potentials, spikes in replies}) != 3:
+            raise ValueError("route probe needs pairwise distinct replies for columns 0, 1, and 2")
         if self.bank.expect(3) == self.bank.expect(None):
             raise ValueError("route fault probe needs an observable event on column 3")
         threshold_probe = self._threshold_probe()
@@ -322,7 +348,7 @@ class Session:
             self.bank.weights[addr] = word
             self.exchange("weight_write_applies", lane_request(column), column)
         finally:
-            self.write(TARGET_WEIGHT, addr, original)
+            self._restore(TARGET_WEIGHT, {addr: original})
             self.bank.weights[addr] = original
         self.exchange("weight_write_restored", lane_request(column), column)
 
@@ -345,7 +371,7 @@ class Session:
             self.bank.thresholds[neuron] = word
             self.exchange("threshold_write_applies", lane_request(column), column)
         finally:
-            self.write(TARGET_THRESHOLD, neuron, original)
+            self._restore(TARGET_THRESHOLD, {neuron: original})
             self.bank.thresholds[neuron] = original
         if self.in_sync:
             self._check_ram_word(TARGET_THRESHOLD, neuron, original)
@@ -359,8 +385,7 @@ class Session:
                 self.write(TARGET_ROUTE, addr, entry)
             self.exchange("route_multihop", lane_request(0), 2)
         finally:
-            for addr in chain:
-                self.write(TARGET_ROUTE, addr, route_identity(addr))
+            self._restore(TARGET_ROUTE, {addr: route_identity(addr) for addr in chain})
         self.exchange("route_multihop_restored", lane_request(0), 0)
         self.exchange("route_multihop_hop_restored", lane_request(1), 1)
         if not self.in_sync:
@@ -374,7 +399,7 @@ class Session:
             # Sticky ingress_fault is on LD3 now and clears on the next good frame.
             time.sleep(hold_fault_s)
         finally:
-            self.write(TARGET_ROUTE, invalid_addr, route_identity(invalid_addr))
+            self._restore(TARGET_ROUTE, {invalid_addr: route_identity(invalid_addr)})
         self.exchange("route_invalid_restored", lane_request(invalid_addr), invalid_addr)
 
 

@@ -41,6 +41,8 @@ def shipped_bank() -> check.Bank:
 class FakeSoc:
     """Model of the SoC's externally visible frame behaviour."""
 
+    timeout = 0.01
+
     def __init__(self, sw: int = SWITCHES) -> None:
         self.bank = shipped_bank()
         self.routes = [check.ROUTE_VALID | check.ROUTE_TERMINAL | i for i in range(NEURONS)]
@@ -301,6 +303,8 @@ def test_failed_read_only_probe_sends_no_configuration_writes(soc, monkeypatch):
 
 def test_streaming_peer_stops_after_first_extra_byte():
     class StreamingPeer:
+        timeout = 0.01
+
         def read(self, size):
             return bytes(size)
 
@@ -310,14 +314,27 @@ def test_streaming_peer_stops_after_first_extra_byte():
     assert not quiet
 
 
-def test_full_frame_without_quiet_window_fails(monkeypatch):
-    clock = iter([0.0, 0.0, 0.001, 0.021])
-    monkeypatch.setattr(check.time, "monotonic", lambda: next(clock))
-    session = session_for(FakeSoc())
-    session.quiet_s = 0.01
-    session.exchange("baseline", [0] * NEURONS, None)
-    assert not session.in_sync
-    assert "quiet window" in session.results[0].failures[0]
+@pytest.mark.parametrize("quiet_s, expected", [(0.001, True), (0.01, False)])
+def test_blocking_read_respects_deadline_and_quiet_window(monkeypatch, quiet_s, expected):
+    class ClockedPeer:
+        timeout = 0.01
+        now = 0.0
+        waits = []
+
+        def read(self, size):
+            self.waits.append(self.timeout)
+            self.now += self.timeout
+            return bytes(check.RESPONSE_BYTES) if len(self.waits) == 1 else b""
+
+    peer = ClockedPeer()
+    monkeypatch.setattr(check.time, "monotonic", lambda: peer.now)
+    session = session_for(peer, timeout_s=0.018)
+    session.quiet_s = quiet_s
+    raw, quiet = session._read_until_quiet()
+    assert len(raw) == check.RESPONSE_BYTES
+    assert quiet is expected
+    assert peer.waits == pytest.approx([0.01, min(quiet_s, 0.008)])
+    assert peer.timeout == 0.01
 
 
 def test_sw14_high_on_the_wire_is_called_out():
@@ -361,15 +378,46 @@ def test_custom_bank_uses_observable_legal_probes():
 
 
 
-def test_dropped_intermediate_route_restore_cannot_pass_without_soak():
-    class DropsHopRestore(FakeSoc):
-        def apply_write(self, target, addr, data):
-            if (target, addr, data) != (check.TARGET_ROUTE, 1, check.route_identity(1)):
-                super().apply_write(target, addr, data)
 
-    session = session_for(DropsHopRestore())
+def test_identical_route_columns_reject_hidden_nonidentity_before_writes(monkeypatch):
+    soc = FakeSoc()
+    session = session_for(soc)
+    for bank in (soc.bank, session.bank):
+        for row in range(NEURONS):
+            bank.weights[row * NEURONS + 1] = bank.weights[row * NEURONS]
+    soc.routes[0] = check.ROUTE_VALID | 1
+    writes = []
+    original_write = soc.apply_write
+
+    def record_write(*args):
+        writes.append(args)
+        original_write(*args)
+
+    monkeypatch.setattr(soc, "apply_write", record_write)
+    with pytest.raises(ValueError, match="pairwise distinct"):
+        session.run(soak=0, hold_fault_s=0.0)
+    assert writes == []
+    assert soc.routes[0] == check.ROUTE_VALID | 1
+
+
+@pytest.mark.parametrize(
+    "addr, word, scenario",
+    [
+        (0, check.ROUTE_VALID | 1, "route_multihop"),
+        (1, check.ROUTE_VALID | 2, "route_multihop"),
+        (0, check.route_identity(0), "route_multihop_restored"),
+        (1, check.route_identity(1), "route_multihop_hop_restored"),
+    ],
+)
+def test_dropped_route_write_cannot_pass_without_soak(addr, word, scenario):
+    class DropsRouteWrite(FakeSoc):
+        def apply_write(self, target, address, data):
+            if (target, address, data) != (check.TARGET_ROUTE, addr, word):
+                super().apply_write(target, address, data)
+
+    session = session_for(DropsRouteWrite())
     session.run(soak=0, hold_fault_s=0.0)
-    assert "route_multihop_hop_restored" in {r.name for r in session.results if r.failures}
+    assert scenario in {r.name for r in session.results if r.failures}
 
 
 def test_session_restores_everything_it_wrote():
@@ -535,6 +583,24 @@ def test_main_reports_a_dropped_port_as_a_failed_session(monkeypatch, capsys):
     assert soc.closed
 
 
+
+def test_main_reports_runtime_state_after_failed_restore(monkeypatch, tmp_path, capsys):
+    class DropsOnRestore(FakeSoc):
+        def apply_write(self, target, addr, data):
+            if (target, addr, data) == (check.TARGET_WEIGHT, 5, 0):
+                raise OSError("device disconnected")
+            super().apply_write(target, addr, data)
+
+    soc = DropsOnRestore()
+    use_port(monkeypatch, soc)
+    evidence = tmp_path / "evidence.json"
+    assert check.main(BASE_ARGS + FAST_ARGS + ["--json", str(evidence)]) == check.EXIT_FAIL
+    assert soc.bank.weights[5] == 0x0040
+    message = "restore failed for RAM target 0, addresses 5: device disconnected"
+    assert message in capsys.readouterr().out
+    assert message in json.loads(evidence.read_text())["error"]
+
+
 def test_main_reports_an_unopenable_port_as_a_setup_error(monkeypatch, capsys):
     def refuse(name, baud):
         raise OSError("no such device")
@@ -558,6 +624,14 @@ def test_main_reports_an_unopenable_port_as_a_setup_error(monkeypatch, capsys):
 def test_unusable_arguments_are_rejected(argv):
     with pytest.raises(SystemExit) as excinfo:
         check.parse_args(argv)
+    assert excinfo.value.code == check.EXIT_USAGE
+
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "0"])
+def test_timeout_must_be_positive_and_finite(value):
+    with pytest.raises(SystemExit) as excinfo:
+        check.parse_args(BASE_ARGS + ["--timeout-s", value])
     assert excinfo.value.code == check.EXIT_USAGE
 
 
