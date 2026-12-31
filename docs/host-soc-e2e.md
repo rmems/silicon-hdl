@@ -290,7 +290,8 @@ rest between requests. It then uses `lif_reference.py` to model one tick per
 active lane in ascending order and compares the snapshot after the final tick.
 An empty frame gets one no-input tick. The checker requires positive leak and
 thresholds to guarantee a return to rest. The checker reads the original
-weight and threshold words with `0xA6` before overwriting either one.
+weight and threshold words with `0xA6` immediately before their respective
+write probes.
 Custom banks must provide a threshold probe that changes a spike bit and
 distinct replies for columns 0 through 3, each distinguishable from all other
 destinations and from a dropped event. Use the freshly programmed identity
@@ -308,7 +309,8 @@ bitstream before another board run.
 
 The simulation runs slower than real time. That is harmless for logic, but the
 crate's default 100 ms I/O timeout needs roughly 4 MHz simulated, so a crate
-timeout here means the machine is too slow, not that the design failed.
+timeout can come from slow simulation or a missing RTL reply. Check the
+exact-value result and the simulator throughput together.
 
 ## Runbook B — board in the loop
 

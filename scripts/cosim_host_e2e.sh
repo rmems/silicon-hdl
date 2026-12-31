@@ -9,7 +9,8 @@
 #   COSIM_JSON=evidence.json bash scripts/cosim_host_e2e.sh  # keep the session record
 #
 # Linux only (PTY). Run from anywhere; the $readmemh paths need the repo root and
-# this script cd's there. See docs/host-soc-e2e.md, Runbook A.
+# this script cd's there. Relative SILICON_BRIDGE_DIR, COSIM_JSON and
+# COSIM_OBJ_DIR are resolved from the HDL repo root. See Runbook A.
 
 set -euo pipefail
 
@@ -77,8 +78,7 @@ python3 scripts/host_e2e_check.py "${check_args[@]}" || status=1
 if [[ -n "${SILICON_BRIDGE_DIR:-}" ]]; then
   echo "==> real silicon-bridge crate: $(git -C "$SILICON_BRIDGE_DIR" rev-parse HEAD)"
   # The crate's I/O timeout is sized for a 100 MHz board. The co-sim is slower
-  # than real time, so a pass needs enough simulated MHz; a timeout here means
-  # "machine too slow" until proven otherwise.
+  # than real time. A timeout can indicate slow simulation or a missing reply.
   (cd "$SILICON_BRIDGE_DIR" && cargo run --quiet --features uart --example uart_host_smoke -- "$PORT") \
     || status=1
 fi

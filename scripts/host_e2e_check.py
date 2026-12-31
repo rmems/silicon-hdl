@@ -31,6 +31,7 @@ mid-restore leaves the board dirty, which the report says. Reprogram if in doubt
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import struct
@@ -43,6 +44,13 @@ from pathlib import Path
 
 import lif_reference
 import q88
+
+try:
+    from termios import error as TermiosError
+except ImportError:  # Windows pySerial does not use termios.
+    TermiosError = OSError
+
+SERIAL_IO_ERRORS = (OSError, TermiosError)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_WEIGHTS = REPO_ROOT / "spikenaut-core-sv" / "mem" / "merged_v2_weights.mem"
@@ -215,9 +223,7 @@ class Session:
                 wait_s = min(poll_s, deadline - now)
                 if len(buffer) == size:
                     wait_s = min(wait_s, max(0.0, last_rx + self.quiet_s - now))
-                if self.port.timeout != wait_s:
-                    self.port.timeout = wait_s
-                chunk = self.port.read(size - len(buffer) or 1)
+                chunk = self._receive(size - len(buffer) or 1, wait_s)
                 now = time.monotonic()
                 if chunk:
                     buffer += chunk
@@ -227,16 +233,22 @@ class Session:
                 if not chunk and len(buffer) == size and last_rx + self.quiet_s <= min(now, deadline):
                     return bytes(buffer), True
             return bytes(buffer), False
-        except OSError:
-            self._transport_usable = False
-            raise
         finally:
             if self._transport_usable and self.port.timeout != poll_s:
-                try:
-                    self.port.timeout = poll_s
-                except OSError:
-                    self._transport_usable = False
-                    raise
+                self._receive(0, poll_s)
+
+    def _receive(self, count: int, timeout: float) -> bytes:
+        try:
+            if self.port.timeout != timeout:
+                self.port.timeout = timeout
+            return self.port.read(count) if count else b""
+        except SERIAL_IO_ERRORS as exc:
+            code = getattr(exc, "errno", None) or (exc.args[0] if exc.args else None)
+            # An interrupted/would-block receive leaves the already-sent frame
+            # intact. Other receive errors may mean the port is disconnected.
+            if code not in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                self._transport_usable = False
+            raise
 
     def _settle(self) -> None:
         time.sleep(self.bank.settle_s())
@@ -248,9 +260,11 @@ class Session:
                 self.port.flush()
             elif written != 0:
                 raise OSError(f"partial UART write: {written} of {len(frame)} bytes")
-        except OSError:
+        except SERIAL_IO_ERRORS as exc:
             self._transport_usable = False
-            raise
+            if isinstance(exc, OSError):
+                raise
+            raise OSError(f"UART write or drain failed: {exc}") from exc
         if written == 0:
             raise NoBytesWritten("UART write accepted no bytes")
 
@@ -262,7 +276,7 @@ class Session:
         failed = []
         for addr, word in words.items():
             if not self._transport_usable:
-                failed.append(f"{addr} (not attempted: transport framing uncertain)")
+                failed.append(f"{addr} (not attempted: transport unavailable or transmit framing uncertain)")
                 continue
             try:
                 self.write(target, addr, word)

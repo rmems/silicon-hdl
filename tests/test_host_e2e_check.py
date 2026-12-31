@@ -84,7 +84,11 @@ class FakeSoc:
                 del self.rx[:5]
                 bank = {check.TARGET_WEIGHT: self.bank.weights,
                         check.TARGET_THRESHOLD: self.bank.thresholds}[frame[1]]
-                self.tx += frame + struct.pack(">h", bank[frame[2]])
+                count = int.from_bytes(frame[3:], "big")
+                if count:
+                    self.tx += frame + b"".join(
+                        struct.pack(">h", bank[(frame[2] + i) % 256]) for i in range(count)
+                    )
             elif sync == check.WRITE_SYNC and len(self.rx) >= 5:
                 frame = bytes(self.rx[:5])
                 del self.rx[:5]
@@ -229,7 +233,7 @@ def session_for(port, *, sw: int = SWITCHES, timeout_s: float = 0.02) -> check.S
 @pytest.fixture(autouse=True)
 def no_settle_wait(monkeypatch):
     # The fake has no membranes to wait for; the wait itself has its own test.
-    monkeypatch.setattr(check.Session, "_settle", lambda self: None)
+    monkeypatch.setattr(check.time, "sleep", lambda seconds: None)
 
 
 def run_session(port, **kwargs) -> check.Session:
@@ -378,8 +382,9 @@ def test_hidden_threshold_mismatch_is_rejected_before_threshold_write():
     assert soc.bank.thresholds[neuron] == 32766 != previous
 
 
-def test_custom_bank_uses_observable_legal_probes():
-    soc = FakeSoc()
+@pytest.mark.parametrize("peer", [FakeSoc, WeightWritesIgnored])
+def test_custom_bank_uses_observable_legal_probes(peer):
+    soc = peer()
     session = session_for(soc)
     for bank in (soc.bank, session.bank):
         bank.weights[0] = 0
@@ -393,7 +398,8 @@ def test_custom_bank_uses_observable_legal_probes():
     assert session.bank.expect(column)[1] != original[1]
     session.bank.thresholds[neuron] = old
     session.run(soak=0, hold_fault_s=0.0)
-    assert all(result.passed for result in session.results)
+    failed = [result.name for result in session.results if not result.passed]
+    assert failed == ([] if peer is FakeSoc else ["weight_write_applies"])
     assert soc.bank.weights[5] == 0x0040
 
 
@@ -442,8 +448,8 @@ def test_dropped_route_write_cannot_pass_without_soak(addr, word, scenario):
 
 
 
-@pytest.mark.parametrize("recoverable", [True, False])
-def test_route_restore_continues_only_when_no_bytes_were_sent(recoverable):
+@pytest.mark.parametrize("failure", ["zero", "disconnect", "timeout", "short"])
+def test_route_restore_continues_only_when_no_bytes_were_sent(failure):
     class FailsFirstRestore(FakeSoc):
         restore_addresses = []
 
@@ -453,16 +459,83 @@ def test_route_restore_continues_only_when_no_bytes_were_sent(recoverable):
                 if data == check.encode_write(check.TARGET_ROUTE, addr, check.route_identity(addr)):
                     self.restore_addresses.append(addr)
                     if addr == 0:
-                        if recoverable:
-                            return 0
+                        if failure == "zero":
+                            return 0  # Explicit outcome, not pySerial's timed-write path.
+                        if failure in ("timeout", "short"):
+                            super().write(data[:2])  # The peer saw a frame prefix.
+                            if failure == "short":
+                                return 2
+                            raise pytest.importorskip("serial").SerialTimeoutException("write timed out")
                         raise OSError("device disconnected")
             return super().write(data)
 
     peer = FailsFirstRestore()
     with pytest.raises(RuntimeError, match="restore failed for RAM target 3, addresses 0"):
         session_for(peer).run(soak=0, hold_fault_s=0)
+    recoverable = failure == "zero"
     assert peer.restore_addresses == ([2, 0, 1, 2] if recoverable else [2, 0])
     assert peer.routes[1] == (check.route_identity(1) if recoverable else check.ROUTE_VALID | 2)
+
+
+
+@pytest.mark.parametrize("operation", ["read", "timeout", "disconnect"])
+def test_receive_error_only_blocks_restore_if_link_may_be_lost(operation):
+    import errno
+
+    class ReceiveError(FakeSoc):
+        armed = False
+        faulted = False
+
+        def __setattr__(self, name, value):
+            if name == "timeout" and self.armed and not self.faulted and operation == "timeout":
+                self.faulted = True
+                raise InterruptedError(errno.EINTR, "timeout setter interrupted")
+            super().__setattr__(name, value)
+
+        def respond(self, words):
+            self.armed = self.bank.weights[5] == 0x0040
+            return super().respond(words)
+
+        def read(self, size):
+            if self.armed and not self.faulted and operation != "timeout":
+                self.faulted = True
+                if operation == "disconnect":
+                    raise OSError(errno.EIO, "device disconnected")
+                raise BlockingIOError(errno.EAGAIN, "receive would block")
+            return super().read(size)
+
+    soc = ReceiveError()
+    session = session_for(soc)
+    session.quiet_s = 0.001
+    expected = RuntimeError if operation == "disconnect" else OSError
+    with pytest.raises(expected, match="unavailable" if operation == "disconnect" else "interrupt|block"):
+        session.run(soak=0, hold_fault_s=0)
+    assert soc.faulted
+    assert soc.bank.weights[5] == (0x0040 if operation == "disconnect" else 0)
+
+
+def test_drain_error_during_restore_reports_address_and_stops_cleanup():
+    import errno
+
+    termios = pytest.importorskip("termios")
+
+    class DrainError(FakeSoc):
+        fail_drain = False
+
+        def apply_write(self, target, addr, data):
+            if (target, addr, data) == (check.TARGET_ROUTE, 0, check.route_identity(0)):
+                self.fail_drain = True
+            else:
+                super().apply_write(target, addr, data)
+
+        def flush(self):
+            if self.fail_drain:
+                raise termios.error(errno.EIO, "tcdrain failed")
+
+    soc = DrainError()
+    with pytest.raises(RuntimeError, match=r"addresses 0: .*tcdrain failed.*1 .*not attempted"):
+        session_for(soc).run(soak=0, hold_fault_s=0)
+    assert soc.routes[1] == check.ROUTE_VALID | 2
 
 
 def test_session_restores_everything_it_wrote():
@@ -499,10 +572,18 @@ def test_stale_bytes_are_not_mistaken_for_the_next_reply():
 
 
 def test_settle_runs_before_every_exchange(monkeypatch):
-    calls = []
-    monkeypatch.setattr(check.Session, "_settle", lambda self: calls.append(1))
-    session = run_session(FakeSoc())
-    assert len(calls) == len(session.results)
+    events = []
+
+    class TracedPeer(FakeSoc):
+        def write(self, data):
+            if data[0] == check.STIMULUS_SYNC:
+                events.append("stimulus")
+            return super().write(data)
+
+    monkeypatch.setattr(check.time, "sleep", lambda seconds: events.append("settle") if seconds else None)
+    session = session_for(TracedPeer())
+    session.run(soak=0, hold_fault_s=0)
+    assert events == ["settle", "stimulus"] * len(session.results)
 
 
 def test_settle_covers_the_slowest_return_to_rest():
@@ -548,6 +629,7 @@ def test_expect_matches_hand_worked_bank_words():
     assert bank.expect(1)[1] == 0x0100  # neuron 8 fires on column 1
     assert bank.expect(2)[1] == 0x000A  # neurons 1 and 3 on column 2
     assert bank.expect(None) == ([0] * NEURONS, 0)
+    assert bank.expect((2, 4))[0][0] == 0x00C0
 
 
 def test_codec_agrees_with_the_golden_frame_vectors():
