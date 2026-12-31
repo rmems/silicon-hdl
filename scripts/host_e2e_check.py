@@ -54,6 +54,7 @@ REQUEST_BYTES = 33
 RESPONSE_BYTES = 36
 STIMULUS_SYNC = 0xAA
 WRITE_SYNC = 0xA5
+READ_SYNC = 0xA6
 #: SW14 enables online STDP, which rewrites the weights these checks depend on.
 SW_LEARN_BIT = 14
 
@@ -197,25 +198,20 @@ class Session:
         self.results: list[ScenarioResult] = []
         self.in_sync = True
 
-    def _read_until_quiet(self) -> tuple[bytes, bool]:
-        """Read until the line goes idle.
-
-        Stopping at 36 bytes could never see a 37th, which is the failure that
-        permanently desynchronizes a host doing ``read_exact(36)``. So a complete
-        frame still has to be followed by a quiet window.
-        """
+    def _read_until_quiet(self, size: int = RESPONSE_BYTES) -> tuple[bytes, bool]:
+        """Read one frame and detect excess bytes within the idle window."""
         buffer = bytearray()
         deadline = time.monotonic() + self.timeout_s
         last_rx = time.monotonic()
         while True:
-            chunk = self.port.read(RESPONSE_BYTES + 1 - len(buffer))
+            chunk = self.port.read(size + 1 - len(buffer))
             now = time.monotonic()
             if chunk:
                 buffer += chunk
                 last_rx = now
-            if len(buffer) > RESPONSE_BYTES or now >= deadline:
+            if len(buffer) > size or now >= deadline:
                 return bytes(buffer), False
-            if not chunk and len(buffer) == RESPONSE_BYTES and now - last_rx >= self.quiet_s:
+            if not chunk and len(buffer) == size and now - last_rx >= self.quiet_s:
                 return bytes(buffer), True
 
     def _settle(self) -> None:
@@ -225,6 +221,19 @@ class Session:
         """Runtime write. Writes arm no response, so this only ever sends."""
         self.port.write(encode_write(target, addr, data))
         self.port.flush()
+
+    def _check_ram_word(self, target: int, addr: int, expected: int) -> None:
+        request = bytes((READ_SYNC, target, addr, 0, 1))
+        self.port.write(request)
+        self.port.flush()
+        raw, quiet = self._read_until_quiet(len(request) + 2)
+        if not quiet or raw[:len(request)] != request:
+            raise RuntimeError(f"invalid RAM readback for target {target}, address {addr}")
+        (actual,) = struct.unpack(">h", raw[len(request):])
+        if actual != expected:
+            raise RuntimeError(
+                f"RAM target {target}, address {addr}: read {actual}, expected {expected}"
+            )
 
     def exchange(self, name: str, words: list[int], column: int | tuple[int | None, ...] | None) -> None:
         """Send one frame and check the reply against ``Bank.expect(column)``."""
@@ -279,10 +288,16 @@ class Session:
         if any(not result.passed for result in self.results):
             return
 
+        # The fixed route probes need distinct observable replies to test writes.
+        if any(self.bank.expect(lane) == self.bank.expect(2) for lane in (0, 1)):
+            raise ValueError("route probe needs columns 0 and 1 to differ from column 2")
+        if self.bank.expect(3) == self.bank.expect(None):
+            raise ValueError("route fault probe needs an observable event on column 3")
+        threshold_probe = self._threshold_probe()
         self._weight_write_scenarios()
         if not self.in_sync:
             return
-        self._threshold_write_scenarios()
+        self._threshold_write_scenarios(*threshold_probe)
         if not self.in_sync:
             return
         self._route_scenarios(hold_fault_s)
@@ -295,11 +310,13 @@ class Session:
         self.port.reset_input_buffer()
 
     def _weight_write_scenarios(self) -> None:
-        # A structurally-zero column and a small weight: visible in the reply and
-        # below threshold, so the write's effect is on the potential alone.
+        # Use a small signed weight that differs from the original word.
         neuron, column, word = 0, 5, 0x0040
         addr = self.bank.weight_addr(neuron, column)
         original = self.bank.weights[addr]
+        if word == original:
+            word = -word
+        self._check_ram_word(TARGET_WEIGHT, addr, original)
         try:
             self.write(TARGET_WEIGHT, addr, word)
             self.bank.weights[addr] = word
@@ -309,11 +326,20 @@ class Session:
             self.bank.weights[addr] = original
         self.exchange("weight_write_restored", lane_request(column), column)
 
-    def _threshold_write_scenarios(self) -> None:
-        # Drop neuron 0's threshold under its column-0 weight so it newly spikes.
-        neuron, column = 0, 0
+    def _threshold_probe(self) -> tuple[int, int, int]:
+        """Find a legal threshold that changes the spike bit on a resting lane."""
+        for neuron, threshold in enumerate(self.bank.thresholds):
+            for column in range(NUM_NEURONS):
+                weight = self.bank.weights[self.bank.weight_addr(neuron, column)]
+                if 0 < weight < threshold:
+                    return neuron, column, weight
+                if threshold <= weight < 0x7FFF:
+                    return neuron, column, weight + 1
+        raise ValueError("bank has no positive threshold probe that changes a spike bit")
+
+    def _threshold_write_scenarios(self, neuron: int, column: int, word: int) -> None:
         original = self.bank.thresholds[neuron]
-        word = self.bank.weights[self.bank.weight_addr(neuron, column)] - 1
+        self._check_ram_word(TARGET_THRESHOLD, neuron, original)
         try:
             self.write(TARGET_THRESHOLD, neuron, word)
             self.bank.thresholds[neuron] = word
@@ -321,6 +347,8 @@ class Session:
         finally:
             self.write(TARGET_THRESHOLD, neuron, original)
             self.bank.thresholds[neuron] = original
+        if self.in_sync:
+            self._check_ram_word(TARGET_THRESHOLD, neuron, original)
         self.exchange("threshold_write_restored", lane_request(column), column)
 
     def _route_scenarios(self, hold_fault_s: float) -> None:

@@ -77,6 +77,12 @@ class FakeSoc:
                 words = struct.unpack(f">{NEURONS}H", bytes(self.rx[1 : check.REQUEST_BYTES]))
                 del self.rx[: check.REQUEST_BYTES]
                 self.tx += self.respond(words)
+            elif sync == check.READ_SYNC and len(self.rx) >= 5:
+                frame = bytes(self.rx[:5])
+                del self.rx[:5]
+                bank = {check.TARGET_WEIGHT: self.bank.weights,
+                        check.TARGET_THRESHOLD: self.bank.thresholds}[frame[1]]
+                self.tx += frame + struct.pack(">h", bank[frame[2]])
             elif sync == check.WRITE_SYNC and len(self.rx) >= 5:
                 frame = bytes(self.rx[:5])
                 del self.rx[:5]
@@ -318,6 +324,52 @@ def test_sw14_high_on_the_wire_is_called_out():
     # Reachable even with a valid --expect-sw: the operator flips SW14 mid-run.
     session = run_session(FakeSoc(sw=SWITCHES | 1 << check.SW_LEARN_BIT))
     assert any("STDP" in failure for r in session.results for failure in r.failures)
+
+
+
+def test_hidden_threshold_mismatch_is_rejected_before_threshold_write():
+    soc = FakeSoc()
+    session = session_for(soc)
+    neuron, _, _ = session._threshold_probe()
+    previous = soc.bank.thresholds[neuron]
+    # Both thresholds are above every weight, so the UART spike probe cannot tell them apart.
+    session.bank.thresholds[neuron] = 32767
+    soc.bank.thresholds[neuron] = 32766
+    assert max(soc.bank.weights[neuron * NEURONS:(neuron + 1) * NEURONS]) < 32766
+    with pytest.raises(RuntimeError, match="RAM target 1"):
+        session.run(soak=0, hold_fault_s=0.0)
+    assert soc.bank.thresholds[neuron] == 32766 != previous
+
+
+def test_custom_bank_uses_observable_legal_probes():
+    soc = FakeSoc()
+    session = session_for(soc)
+    for bank in (soc.bank, session.bank):
+        bank.weights[0] = 0
+        bank.weights[5] = 0x0040
+    neuron, column, word = session._threshold_probe()
+    assert column != 0
+    assert 0 < word <= 0x7FFF
+    original = session.bank.expect(column)
+    old = session.bank.thresholds[neuron]
+    session.bank.thresholds[neuron] = word
+    assert session.bank.expect(column)[1] != original[1]
+    session.bank.thresholds[neuron] = old
+    session.run(soak=0, hold_fault_s=0.0)
+    assert all(result.passed for result in session.results)
+    assert soc.bank.weights[5] == 0x0040
+
+
+
+def test_dropped_intermediate_route_restore_cannot_pass_without_soak():
+    class DropsHopRestore(FakeSoc):
+        def apply_write(self, target, addr, data):
+            if (target, addr, data) != (check.TARGET_ROUTE, 1, check.route_identity(1)):
+                super().apply_write(target, addr, data)
+
+    session = session_for(DropsHopRestore())
+    session.run(soak=0, hold_fault_s=0.0)
+    assert "route_multihop_hop_restored" in {r.name for r in session.results if r.failures}
 
 
 def test_session_restores_everything_it_wrote():

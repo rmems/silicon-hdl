@@ -289,7 +289,10 @@ normally timing-dependent. The checker waits for the neural state to return to
 rest between requests. It then uses `lif_reference.py` to model one tick per
 active lane in ascending order and compares the snapshot after the final tick.
 An empty frame gets one no-input tick. The checker requires positive leak and
-thresholds to guarantee a return to rest.
+thresholds to guarantee a return to rest. The checker reads the original
+weight and threshold words with `0xA6` before overwriting either one.
+Custom banks must provide a threshold probe that changes a spike bit and
+distinguishable replies for the fixed route probes.
 
 | Proves | Does not prove |
 | --- | --- |
