@@ -357,8 +357,8 @@ first: it rehearses these same programs against the RTL and costs seconds.
    ```
 
    On Windows the board is a `COM*` port and the script runs natively. A failure
-   names the scenario and the neuron, and the JSON keeps every request and
-   response byte. Then, from a `silicon-bridge` checkout at its publish candidate,
+   names the scenario and the neuron, and the JSON records each stimulus
+   request and response. Then, from a `silicon-bridge` checkout at its publish candidate,
    run the crate's own session and record it in that repository's
    `docs/hardware-smoke-note.md`
    ([silicon-bridge#84](https://github.com/rmems/silicon-bridge/issues/84)):

@@ -68,7 +68,8 @@ text as the release body.
 
 [GitHub Release v0.2.0](https://github.com/rmems/silicon-hdl/releases/tag/v0.2.0)
 was published on 2026-12-17. The tag points to `d45163f`, the #69 changelog
-merge on `main`. That revision includes the 16-neuron SoC, signed Q8.8
+merge on `main`. The changelog section dates the earlier demo snapshot at
+`ba5d521` to 2026-09-14. The published revision includes the 16-neuron SoC, signed Q8.8
 vectors, UART framing tests, and the recorded Phase C heartbeat smoke.
 The physical UART host session remains pending under #54. STDP writeback
 and AER routing landed after this release revision.

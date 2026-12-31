@@ -197,7 +197,7 @@ class Session:
         self.results: list[ScenarioResult] = []
         self.in_sync = True
 
-    def _read_until_quiet(self) -> bytes:
+    def _read_until_quiet(self) -> tuple[bytes, bool]:
         """Read until the line goes idle.
 
         Stopping at 36 bytes could never see a 37th, which is the failure that
@@ -208,15 +208,15 @@ class Session:
         deadline = time.monotonic() + self.timeout_s
         last_rx = time.monotonic()
         while True:
-            chunk = self.port.read(256)
+            chunk = self.port.read(RESPONSE_BYTES + 1 - len(buffer))
             now = time.monotonic()
             if chunk:
                 buffer += chunk
                 last_rx = now
-            elif len(buffer) >= RESPONSE_BYTES and now - last_rx >= self.quiet_s:
-                return bytes(buffer)
-            elif now >= deadline:
-                return bytes(buffer)
+            if len(buffer) > RESPONSE_BYTES or now >= deadline:
+                return bytes(buffer), False
+            if not chunk and len(buffer) == RESPONSE_BYTES and now - last_rx >= self.quiet_s:
+                return bytes(buffer), True
 
     def _settle(self) -> None:
         time.sleep(self.bank.settle_s())
@@ -234,7 +234,7 @@ class Session:
         request = encode_request(words)
         self.port.write(request)
         self.port.flush()
-        raw = self._read_until_quiet()
+        raw, quiet = self._read_until_quiet()
 
         result = ScenarioResult(name, request.hex(), raw.hex())
         self.results.append(result)
@@ -242,6 +242,11 @@ class Session:
             result.failures.append(f"got {len(raw)} bytes, need exactly {RESPONSE_BYTES}")
             # Every later byte boundary is now in doubt, so nothing downstream of
             # this could mean anything. Stop rather than report a cascade.
+            self.in_sync = False
+            return
+
+        if not quiet:
+            result.failures.append("response deadline expired before the quiet window completed")
             self.in_sync = False
             return
 
@@ -271,8 +276,15 @@ class Session:
             self.exchange(f"lane_{lane}", lane_request(lane), lane)
         self.exchange("sync_valued_payload", [0xAAA5, 0, 0xA5AA] + [0] * 13, (0, 2))
         self.exchange("multi_lane_drain", [0, 0, 0xFF00, 0, 0x0100] + [0] * 11, (2, 4))
+        if any(not result.passed for result in self.results):
+            return
+
         self._weight_write_scenarios()
+        if not self.in_sync:
+            return
         self._threshold_write_scenarios()
+        if not self.in_sync:
+            return
         self._route_scenarios(hold_fault_s)
         for i in range(soak):
             lane = i % NUM_NEURONS
@@ -322,6 +334,9 @@ class Session:
             for addr in chain:
                 self.write(TARGET_ROUTE, addr, route_identity(addr))
         self.exchange("route_multihop_restored", lane_request(0), 0)
+        self.exchange("route_multihop_hop_restored", lane_request(1), 1)
+        if not self.in_sync:
+            return
 
         # An invalid entry drops the event but must still answer normally.
         invalid_addr = 3
@@ -396,6 +411,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--expect-sw must fit in 16 bits")
     if args.expect_sw >> SW_LEARN_BIT & 1:
         parser.error("SW14 enables STDP, which rewrites the weights this checks; set it low")
+    if not math.isfinite(args.timeout_s) or args.timeout_s <= 0:
+        parser.error("--timeout-s must be positive and finite")
+    if not math.isfinite(args.quiet_s) or not 0 <= args.quiet_s < args.timeout_s:
+        parser.error("--quiet-s must be nonnegative and smaller than --timeout-s")
+    if not math.isfinite(args.hold_fault_s) or args.hold_fault_s < 0:
+        parser.error("--hold-fault-s must be nonnegative and finite")
     return args
 
 

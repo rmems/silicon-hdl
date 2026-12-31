@@ -20,6 +20,7 @@
 // The slave device path is written to F once the design is out of reset.
 
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <termios.h>
@@ -140,17 +141,22 @@ bool write_port_file(const std::string& path, const char* device) {
     const std::string tmp = path + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "w");
     if (f == nullptr) return false;
-    std::fprintf(f, "%s\n", device);
-    std::fclose(f);
+    const int written = std::fprintf(f, "%s\n", device);
+    const int closed = std::fclose(f);
+    if (written < 0 || closed != 0) return false;
     return std::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
 bool write_all(int fd, uint8_t byte) {
-    while (true) {
+    while (!g_stop) {
         const ssize_t n = ::write(fd, &byte, 1);
         if (n == 1) return true;
-        if (n < 0 && errno != EAGAIN && errno != EINTR) return false;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno != EAGAIN) return false;
+        pollfd writable{fd, POLLOUT, 0};
+        if (poll(&writable, 1, 10) < 0 && errno != EINTR) return false;
     }
+    return true;  // Shutdown can leave the final byte unsent.
 }
 
 int run_uart(Vspikenaut_soc_basys3_top& top, int master) {

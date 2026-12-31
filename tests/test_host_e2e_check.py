@@ -283,6 +283,37 @@ def test_wrong_switch_pattern_fails_on_every_exchange():
     assert all(r.failures for r in session.results)
 
 
+
+@pytest.mark.parametrize("soc", [FakeSoc(sw=0x1234), NeverAnswers(), LeakyMembrane()])
+def test_failed_read_only_probe_sends_no_configuration_writes(soc, monkeypatch):
+    def unexpected_write(*args):
+        pytest.fail("configuration write after unsuccessful read-only probe")
+
+    monkeypatch.setattr(soc, "apply_write", unexpected_write)
+    assert any(not r.passed for r in run_session(soc).results)
+
+
+def test_streaming_peer_stops_after_first_extra_byte():
+    class StreamingPeer:
+        def read(self, size):
+            return bytes(size)
+
+    session = session_for(StreamingPeer())
+    raw, quiet = session._read_until_quiet()
+    assert len(raw) == check.RESPONSE_BYTES + 1
+    assert not quiet
+
+
+def test_full_frame_without_quiet_window_fails(monkeypatch):
+    clock = iter([0.0, 0.0, 0.001, 0.021])
+    monkeypatch.setattr(check.time, "monotonic", lambda: next(clock))
+    session = session_for(FakeSoc())
+    session.quiet_s = 0.01
+    session.exchange("baseline", [0] * NEURONS, None)
+    assert not session.in_sync
+    assert "quiet window" in session.results[0].failures[0]
+
+
 def test_sw14_high_on_the_wire_is_called_out():
     # Reachable even with a valid --expect-sw: the operator flips SW14 mid-run.
     session = run_session(FakeSoc(sw=SWITCHES | 1 << check.SW_LEARN_BIT))
@@ -506,5 +537,5 @@ def test_read_gives_up_at_the_deadline_on_a_partial_frame():
     soc.tx += b"\x01\x02\x03"
     session = session_for(soc, timeout_s=0.01)
     started = time.monotonic()
-    assert session._read_until_quiet() == b"\x01\x02\x03"
+    assert session._read_until_quiet() == (b"\x01\x02\x03", False)
     assert time.monotonic() - started < 1.0

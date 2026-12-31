@@ -91,7 +91,8 @@ board proof for epic [#54](https://github.com/rmems/silicon-hdl/issues/54) and
    - Vivado hardware manager / `hw_server` Tcl program sequence.
 4. **Minimal smoke** (pick the smallest observable pass/fail):
    - LED: known pattern or static pin state after configuration.
-   - UART: `scripts/host_e2e_check.py --target basys3` over the same USB cable.
+   - UART: run the [board UART command](host-soc-e2e.md#runbook-b--board-in-the-loop)
+     with the serial port and switch pattern for the connected board.
 5. **Failure policy**:
    - Job fails only when board smoke was **explicitly requested** and the host was expected
      online; document skip/disable when the board is disconnected.
