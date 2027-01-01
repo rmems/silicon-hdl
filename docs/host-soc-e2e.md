@@ -310,7 +310,10 @@ bitstream before another board run.
 The simulation runs slower than real time. That is harmless for logic, but the
 crate's default 100 ms I/O timeout needs roughly 4 MHz simulated, so a crate
 timeout can come from slow simulation or a missing RTL reply. Check the
-exact-value result and the simulator throughput together.
+exact-value result and the simulator throughput together. The PTY launcher
+uses the shipped memory banks. A custom low-leak bank would need a settle
+delay measured in simulated ticks, since the checker's delay uses wall time.
+An unverified restore ends the write probes and is reported as a failure.
 
 ## Runbook B — board in the loop
 

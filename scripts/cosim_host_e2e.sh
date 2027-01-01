@@ -49,7 +49,13 @@ verilator --cc --exe --build -j 0 -O3 \
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/cosim-host-e2e.XXXXXX")"
 SIM_PID=""
+BRIDGE_PID=""
 cleanup() {
+  if [[ -n "$BRIDGE_PID" ]]; then
+    # The optional bridge and Cargo children share a dedicated process group.
+    kill -TERM -- "-$BRIDGE_PID" 2>/dev/null || kill -TERM "$BRIDGE_PID" 2>/dev/null || true
+    wait "$BRIDGE_PID" 2>/dev/null || true
+  fi
   if [[ -n "$SIM_PID" ]] && kill -0 "$SIM_PID" 2>/dev/null; then
     kill "$SIM_PID" 2>/dev/null || true
     wait "$SIM_PID" 2>/dev/null || true
@@ -57,6 +63,8 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 "$OBJ_DIR/cosim_uart_pty" --sw "$SW" --port-file "$WORK/port" &
 SIM_PID=$!
@@ -79,8 +87,11 @@ if [[ -n "${SILICON_BRIDGE_DIR:-}" ]]; then
   echo "==> real silicon-bridge crate: $(git -C "$SILICON_BRIDGE_DIR" rev-parse HEAD)"
   # The crate's I/O timeout is sized for a 100 MHz board. The co-sim is slower
   # than real time. A timeout can indicate slow simulation or a missing reply.
-  (cd "$SILICON_BRIDGE_DIR" && cargo run --quiet --features uart --example uart_host_smoke -- "$PORT") \
-    || status=1
+  (cd "$SILICON_BRIDGE_DIR" && exec setsid cargo run --quiet --features uart \
+      --example uart_host_smoke -- "$PORT") &
+  BRIDGE_PID=$!
+  wait "$BRIDGE_PID" || status=1
+  BRIDGE_PID=""
 fi
 
 kill "$SIM_PID"

@@ -360,13 +360,12 @@ class Session:
             if replies.count(replies[lane]) != 1:
                 raise ValueError(f"route probe needs a distinct reply for column {lane}")
         threshold_probe = self._threshold_probe()
-        self._weight_write_scenarios()
-        if not self.in_sync:
+        if not self._weight_write_scenarios():
             return
-        self._threshold_write_scenarios(*threshold_probe)
-        if not self.in_sync:
+        if not self._threshold_write_scenarios(*threshold_probe):
             return
-        self._route_scenarios(hold_fault_s)
+        if not self._route_scenarios(hold_fault_s):
+            return
         for i in range(soak):
             lane = i % NUM_NEURONS
             self.exchange(f"soak_{i}_lane_{lane}", lane_request(lane), lane)
@@ -375,7 +374,17 @@ class Session:
         """Clear what an earlier run left in the host buffer, before anything is sent."""
         self.port.reset_input_buffer()
 
-    def _weight_write_scenarios(self) -> None:
+    def _verify_restoration(self, name: str, lane: int) -> bool:
+        if not self.in_sync:
+            self.results[-1].failures.append("restoration could not be verified after losing framing")
+            return False
+        self.exchange(name, lane_request(lane), lane)
+        result = self.results[-1]
+        if not result.passed:
+            result.failures.append("restoration unverified; reprogram the test bitstream before retrying")
+        return result.passed
+
+    def _weight_write_scenarios(self) -> bool:
         # Use a small signed weight that differs from the original word.
         neuron, column, word = 0, 5, 0x0040
         addr = self.bank.weight_addr(neuron, column)
@@ -390,7 +399,7 @@ class Session:
         finally:
             self._restore(TARGET_WEIGHT, {addr: original})
             self.bank.weights[addr] = original
-        self.exchange("weight_write_restored", lane_request(column), column)
+        return self._verify_restoration("weight_write_restored", column)
 
     def _threshold_probe(self) -> tuple[int, int, int]:
         """Find a legal threshold that changes the spike bit on a resting lane."""
@@ -403,7 +412,7 @@ class Session:
                     return neuron, column, weight + 1
         raise ValueError("bank has no positive threshold probe that changes a spike bit")
 
-    def _threshold_write_scenarios(self, neuron: int, column: int, word: int) -> None:
+    def _threshold_write_scenarios(self, neuron: int, column: int, word: int) -> bool:
         original = self.bank.thresholds[neuron]
         self._check_ram_word(TARGET_THRESHOLD, neuron, original)
         try:
@@ -415,9 +424,9 @@ class Session:
             self.bank.thresholds[neuron] = original
         if self.in_sync:
             self._check_ram_word(TARGET_THRESHOLD, neuron, original)
-        self.exchange("threshold_write_restored", lane_request(column), column)
+        return self._verify_restoration("threshold_write_restored", column)
 
-    def _route_scenarios(self, hold_fault_s: float) -> None:
+    def _route_scenarios(self, hold_fault_s: float) -> bool:
         # 0 -> 1 -> 2: three lookups, so lane 0 must now select column 2.
         chain = {0: ROUTE_VALID | 1, 1: ROUTE_VALID | 2, 2: route_identity(2)}
         try:
@@ -426,10 +435,10 @@ class Session:
             self.exchange("route_multihop", lane_request(0), 2)
         finally:
             self._restore(TARGET_ROUTE, {addr: route_identity(addr) for addr in chain})
-        self.exchange("route_multihop_restored", lane_request(0), 0)
-        self.exchange("route_multihop_hop_restored", lane_request(1), 1)
-        if not self.in_sync:
-            return
+        first_restored = self._verify_restoration("route_multihop_restored", 0)
+        hop_restored = self._verify_restoration("route_multihop_hop_restored", 1)
+        if not (first_restored and hop_restored):
+            return False
 
         # An invalid entry drops the event but must still answer normally.
         invalid_addr = 3
@@ -440,7 +449,7 @@ class Session:
             time.sleep(hold_fault_s)
         finally:
             self._restore(TARGET_ROUTE, {invalid_addr: route_identity(invalid_addr)})
-        self.exchange("route_invalid_restored", lane_request(invalid_addr), invalid_addr)
+        return self._verify_restoration("route_invalid_restored", invalid_addr)
 
 
 def git_head() -> str:

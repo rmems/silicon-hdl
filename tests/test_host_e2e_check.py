@@ -448,6 +448,26 @@ def test_dropped_route_write_cannot_pass_without_soak(addr, word, scenario):
 
 
 
+def test_discarded_weight_restore_blocks_subsequent_configuration_writes():
+    class DropsWeightRestore(FakeSoc):
+        def __init__(self):
+            super().__init__()
+            self.config_writes = []
+
+        def apply_write(self, target, addr, data):
+            self.config_writes.append((target, addr, data))
+            if (target, addr, data) != (check.TARGET_WEIGHT, 5, 0):
+                super().apply_write(target, addr, data)
+
+    peer = DropsWeightRestore()
+    session = run_session(peer)
+    assert session.in_sync
+    assert session.results[-1].name == "weight_write_restored"
+    assert any("restoration unverified" in f for f in session.results[-1].failures)
+    assert peer.bank.weights[5] == 0x0040
+    assert peer.config_writes == [(check.TARGET_WEIGHT, 5, 0x0040), (check.TARGET_WEIGHT, 5, 0)]
+
+
 @pytest.mark.parametrize("failure", ["zero", "disconnect", "timeout", "short"])
 def test_route_restore_continues_only_when_no_bytes_were_sent(failure):
     class FailsFirstRestore(FakeSoc):
