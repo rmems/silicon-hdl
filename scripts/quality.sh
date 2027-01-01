@@ -331,6 +331,14 @@ else
   record "cosim/host_e2e" "FAIL"
 fi
 
+echo ""
+echo "=== Verilator tb_HostStep + two-schedule reference check ==="
+if python3 scripts/test_host_step.py; then
+  record "verilator/tb_HostStep+compare" "PASS"
+else
+  record "verilator/tb_HostStep+compare" "FAIL"
+fi
+
 if [[ "$RUN_VIVADO" -eq 1 ]]; then
   echo ""
   if ! command -v vivado >/dev/null 2>&1; then

@@ -15,7 +15,7 @@ ADR for GitHub [#57](https://github.com/rmems/silicon-hdl/issues/57) /
 | Enable | One-cycle `step_en` from SoC divider in `spikenaut_soc_basys3_top` |
 | Core | `LifNeuron` and `StdpController` update only when `step_en` is 1 (`StdpWriteback` pulses a local stdp_tick once per SoC tick, after `tick_done`) |
 | STDP `WINDOW_WIDTH` | Counts **ticks**, not fabric clocks |
-| Host step | Later [#62](https://github.com/rmems/silicon-hdl/issues/62) may AND/replace the divider |
+| Host step | [Simulation-only HostStep/1](host-step.md) pauses the divider after negotiation. Ordinary builds stay free-running. |
 
 No breadboard. The on-board oscillator is the only clock.
 
