@@ -606,6 +606,66 @@ def test_settle_runs_before_every_exchange(monkeypatch):
     assert events == ["settle", "stimulus"] * len(session.results)
 
 
+
+def test_low_leak_cosim_waits_for_simulated_ticks(tmp_path, monkeypatch):
+    # Model a simulator advancing at one fiftieth the board's tick rate.
+    clock_us = 0
+    tick_file = tmp_path / "ticks"
+    tick_file.write_text("0\n")
+
+    def sleep(seconds):
+        nonlocal clock_us
+        clock_us += round(seconds * 1_000_000)
+        tick_file.write_text(f"{clock_us // 50_000}\n")
+
+    class SlowSoc(FakeSoc):
+        membrane = 0
+        last_tick = 0
+
+        def respond(self, words):
+            tick = clock_us // 50_000
+            column = self.select_column(words)[0]
+            current = max(0, self.membrane - (tick - self.last_tick))
+            weight = self.bank.weights[column]
+            potentials, spikes = self.bank.expect(column)
+            potentials[0] = max(0, current - 1) + weight
+            self.membrane = potentials[0]
+            self.last_tick = tick
+            return self.encode(potentials, spikes)
+
+    peer = SlowSoc()
+    session = session_for(peer, timeout_s=0.2)
+    for bank in (peer.bank, session.bank):
+        bank.leaks[:] = [1] * NEURONS
+        bank.weights[:] = [8, 2] + [0] * (NEURONS ** 2 - 2)
+    session.tick_file = tick_file
+    monkeypatch.setattr(check.time, "sleep", sleep)
+    monkeypatch.setattr(check.time, "monotonic", lambda: clock_us / 1_000_000)
+    session.exchange("drive", check.lane_request(0), 0)
+    session.exchange("probe", check.lane_request(1), 1)
+    assert [result.failures for result in session.results] == [[], []]
+
+
+def test_stalled_cosim_refuses_to_send_stimulus(tmp_path, monkeypatch):
+    ticks = tmp_path / "ticks"
+    ticks.write_text("5\n")
+    peer = FakeSoc()
+    session = session_for(peer)
+    session.tick_file = ticks
+    now = 0.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(check.time, "sleep", sleep)
+    monkeypatch.setattr(check.time, "monotonic", lambda: now)
+    with pytest.raises(TimeoutError, match="no tick progress"):
+        session.exchange("blocked", check.lane_request(0), 0)
+    assert peer.rx == peer.tx == b""
+    assert session.results == []
+
+
 def test_settle_covers_the_slowest_return_to_rest():
     bank = shipped_bank()
     ticks_to_rest = NEURONS * max(abs(w) for w in bank.weights) / min(bank.leaks)
@@ -687,12 +747,13 @@ def test_encode_helpers_guard_their_shapes():
 # --- main(): argument handling, exit codes, evidence ---
 
 
-BASE_ARGS = ["--target", "cosim", "--port", "fake", "--expect-sw", hex(SWITCHES)]
+BASE_ARGS = ["--target", "cosim", "--port", "fake", "--expect-sw", hex(SWITCHES), "--tick-file", "fake-ticks"]
 FAST_ARGS = ["--timeout-s", "0.02", "--quiet-s", "0", "--soak", "1"]
 
 
 def use_port(monkeypatch, port) -> None:
     monkeypatch.setattr(check, "open_serial", lambda name, baud: port)
+    monkeypatch.setattr(check.Session, "_settle", lambda self: None)
 
 
 def test_main_passes_and_records_evidence(monkeypatch, tmp_path, capsys):

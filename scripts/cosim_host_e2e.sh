@@ -66,7 +66,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-"$OBJ_DIR/cosim_uart_pty" --sw "$SW" --port-file "$WORK/port" &
+"$OBJ_DIR/cosim_uart_pty" --sw "$SW" --port-file "$WORK/port" --tick-file "$WORK/ticks" &
 SIM_PID=$!
 
 for _ in $(seq 100); do
@@ -79,7 +79,7 @@ PORT="$(cat "$WORK/port")"
 
 status=0
 
-check_args=(--target cosim --port "$PORT" --expect-sw "$SW")
+check_args=(--target cosim --port "$PORT" --expect-sw "$SW" --tick-file "$WORK/ticks")
 [[ -n "$JSON" ]] && check_args+=(--json "$JSON")
 python3 scripts/host_e2e_check.py "${check_args[@]}" || status=1
 

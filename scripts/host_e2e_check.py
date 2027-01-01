@@ -151,12 +151,14 @@ class Bank:
             raise ValueError("every threshold must be positive for 0 to be a resting state")
         return bank
 
-    def settle_s(self) -> float:
-        """Host-side wait guaranteeing every membrane is back at 0."""
+    def settle_ticks(self) -> int:
+        """Bound the idle ticks needed for every membrane to return to zero."""
         # +1 for the refractory tick a spiking neuron spends clearing.
         max_drive = min(-lif_reference.MIN_MEM, NUM_NEURONS * max(abs(w) for w in self.weights))
-        ticks = math.ceil(max_drive / min(self.leaks)) + 1
-        return ticks * TICK_S + SETTLE_MARGIN_S
+        return math.ceil(max_drive / min(self.leaks)) + 1
+
+    def settle_s(self) -> float:
+        return self.settle_ticks() * TICK_S + SETTLE_MARGIN_S
 
     @staticmethod
     def weight_addr(neuron: int, column: int) -> int:
@@ -201,7 +203,10 @@ class NoBytesWritten(OSError):
 class Session:
     """One port, one bank, one list of results."""
 
-    def __init__(self, port, bank: Bank, expect_sw: int, *, timeout_s: float, quiet_s: float):
+    def __init__(
+        self, port, bank: Bank, expect_sw: int, *, timeout_s: float,
+        quiet_s: float, tick_file: Path | None = None,
+    ):
         self.port = port
         self.bank = bank
         self.expect_sw = expect_sw
@@ -210,6 +215,8 @@ class Session:
         self.results: list[ScenarioResult] = []
         self.in_sync = True
         self._transport_usable = True
+        self.tick_file = tick_file
+        self._previous_settle_ticks = 0
 
     def _read_until_quiet(self, size: int = RESPONSE_BYTES) -> tuple[bytes, bool]:
         """Read one frame and detect excess bytes within the idle window."""
@@ -251,7 +258,29 @@ class Session:
             raise
 
     def _settle(self) -> None:
-        time.sleep(self.bank.settle_s())
+        if self.tick_file is None:
+            time.sleep(self.bank.settle_s())
+            return
+
+        # Use the earlier bank too: a restore may reduce the drive bound
+        # while neurons still carry membrane from the previous stimulus.
+        ticks = self.bank.settle_ticks()
+        tick = int(self.tick_file.read_text(encoding="ascii"))
+        # The starting publication can be one tick behind the RTL.
+        goal = tick + max(ticks, self._previous_settle_ticks) + 1
+        deadline = time.monotonic() + self.timeout_s
+        while tick < goal:
+            time.sleep(0.01)
+            observed = int(self.tick_file.read_text(encoding="ascii"))
+            if observed < tick:
+                raise RuntimeError("simulator tick counter moved backwards")
+            now = time.monotonic()
+            if observed > tick:
+                tick = observed
+                deadline = now + self.timeout_s
+            elif now >= deadline:
+                raise TimeoutError("simulator made no tick progress while settling")
+        self._previous_settle_ticks = ticks
 
     def _send(self, frame: bytes) -> None:
         try:
@@ -488,6 +517,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="what is on the far end; recorded so co-sim evidence cannot pass as a board run",
     )
     parser.add_argument("--port", required=True, help="explicit serial port; never auto-probed")
+    parser.add_argument("--tick-file", type=Path, help="simulator tick counter (cosim only)")
     parser.add_argument(
         "--expect-sw",
         required=True,
@@ -509,6 +539,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--json", type=Path, help="write the full session evidence here")
     args = parser.parse_args(argv)
+    if (args.tick_file is not None) != (args.target == "cosim"):
+        parser.error("--tick-file is required for cosim and unavailable on a physical board")
     if not 0 <= args.expect_sw <= 0xFFFF:
         parser.error("--expect-sw must fit in 16 bits")
     if args.expect_sw >> SW_LEARN_BIT & 1:
@@ -533,7 +565,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: open port={args.port} baud={args.baud} error={exc}")
         return EXIT_USAGE
 
-    session = Session(port, bank, args.expect_sw, timeout_s=args.timeout_s, quiet_s=args.quiet_s)
+    session = Session(
+        port, bank, args.expect_sw, timeout_s=args.timeout_s,
+        quiet_s=args.quiet_s, tick_file=args.tick_file,
+    )
     error = None
     try:
         session.run(soak=args.soak, hold_fault_s=args.hold_fault_s)

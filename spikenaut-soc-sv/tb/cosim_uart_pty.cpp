@@ -137,11 +137,11 @@ class UartLineMonitor {
 
 // Publish atomically: the launcher polls for this file and must never read a
 // half-written path.
-bool write_port_file(const std::string& path, const char* device) {
+bool publish_text(const std::string& path, const char* value) {
     const std::string tmp = path + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "w");
     if (f == nullptr) return false;
-    const int written = std::fprintf(f, "%s\n", device);
+    const int written = std::fprintf(f, "%s\n", value);
     const int closed = std::fclose(f);
     if (written < 0 || closed != 0) return false;
     return std::rename(tmp.c_str(), path.c_str()) == 0;
@@ -159,7 +159,9 @@ bool write_all(int fd, uint8_t byte) {
     return true;  // Shutdown can leave the final byte unsent.
 }
 
-int run_uart(Vspikenaut_soc_basys3_top& top, int master) {
+int run_uart(Vspikenaut_soc_basys3_top& top, int master, const std::string& tick_file) {
+    // Basys3_Top STEP_DIV: 100 MHz fabric, 1 kHz logical tick.
+    constexpr uint64_t cycles_per_tick = 100'000;
     UartLineDriver rx_line;
     UartLineMonitor tx_line;
     uint64_t cycles = 0;
@@ -176,6 +178,11 @@ int run_uart(Vspikenaut_soc_basys3_top& top, int master) {
         top.clk = 1;
         top.eval();
         ++cycles;
+        if (!tick_file.empty() && cycles % cycles_per_tick == 0 &&
+            !publish_text(tick_file, std::to_string(cycles / cycles_per_tick).c_str())) {
+            std::perror("cosim_uart_pty: tick file");
+            return 2;
+        }
 
         uint8_t byte = 0;
         if (tx_line.sample(top.uart_tx != 0, byte)) {
@@ -214,15 +221,18 @@ int main(int argc, char** argv) {
 
     unsigned long sw = 0;
     std::string port_file;
+    std::string tick_file;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--sw") == 0 && i + 1 < argc) {
             sw = std::strtoul(argv[++i], nullptr, 0);
         } else if (std::strcmp(argv[i], "--port-file") == 0 && i + 1 < argc) {
             port_file = argv[++i];
+        } else if (std::strcmp(argv[i], "--tick-file") == 0 && i + 1 < argc) {
+            tick_file = argv[++i];
         }
     }
     if (port_file.empty() || sw > 0xFFFF) {
-        std::fprintf(stderr, "usage: cosim_uart_pty --sw 0xNNNN --port-file PATH\n");
+        std::fprintf(stderr, "usage: cosim_uart_pty --sw 0xNNNN --port-file PATH [--tick-file PATH]\n");
         return 2;
     }
 
@@ -258,13 +268,17 @@ int main(int argc, char** argv) {
     }
     top.rst_n = 0;
 
-    if (!write_port_file(port_file, slave_name)) {
+    if (!tick_file.empty() && !publish_text(tick_file, "0")) {
+        std::perror("cosim_uart_pty: tick file");
+        return 2;
+    }
+    if (!publish_text(port_file, slave_name)) {
         std::perror("cosim_uart_pty: port file");
         return 2;
     }
     std::fprintf(stderr, "cosim_uart_pty: %s sw=0x%04lX\n", slave_name, sw);
 
-    const int status = run_uart(top, master);
+    const int status = run_uart(top, master, tick_file);
     top.final();
     close(slave_keepalive);
     close(master);

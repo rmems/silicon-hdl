@@ -311,8 +311,10 @@ The simulation runs slower than real time. That is harmless for logic, but the
 crate's default 100 ms I/O timeout needs roughly 4 MHz simulated, so a crate
 timeout can come from slow simulation or a missing RTL reply. Check the
 exact-value result and the simulator throughput together. The PTY launcher
-uses the shipped memory banks. A custom low-leak bank would need a settle
-delay measured in simulated ticks, since the checker's delay uses wall time.
+uses the shipped memory banks. The checker waits for the required idle ticks
+through the simulator's progress file, so slower simulation does not shorten
+the settle period. A custom simulator bank must match the checker's memory
+images. The physical board still uses a wall-clock settle delay.
 An unverified restore ends the write probes and is reported as a failure.
 
 ## Runbook B — board in the loop
