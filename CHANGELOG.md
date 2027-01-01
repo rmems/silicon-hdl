@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [Simulation-only host stepping](docs/host-step.md) for
+  [#121](https://github.com/rmems/silicon-hdl/issues/121). Two UART schedules
+  exercise the same tick-indexed LIF trace with learning off. Default v3
+  and the 1 ms divider are unchanged. Board validation remains pending.
 - Documented the [silicon-bridge NIR/AER bundle](docs/nir-aer-bundle.md),
   including producer compatibility IDs, memory layouts and route provenance
   ([#74](https://github.com/rmems/silicon-hdl/issues/74)).

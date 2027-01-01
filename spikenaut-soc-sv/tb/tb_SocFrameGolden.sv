@@ -144,6 +144,9 @@ module tb_SocFrameGolden #(
         .rd_dout         (rd_dout),
         .rx_busy         (rx_busy),
         .rx_abort        (rx_abort),
+        .replay_mode     (1'b0),
+        .replay_busy     (1'b0),
+        .replay_cmd      (),
         .tx_frame_active (tx_frame_active)
     );
 

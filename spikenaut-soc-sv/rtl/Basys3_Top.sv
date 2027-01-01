@@ -64,9 +64,11 @@ module spikenaut_soc_basys3_top #(
     localparam int NUM_OUTPUT_CLASSES = 3;
 
     // gh-14 5u3.5 (P1): inversion in RTL (XDC pin/port rst_n kept for compatibility;
-    // BTNC/CPU_RESET U18 is active-high). Use 'rst' (active-low) for all submodules + local logic.
+    // BTNC/CPU_RESET U18 is active-high). Keep UART and switch synchronizers
+    // alive across logical replay boundaries. BTNC also resets the replay client.
     logic rst;
-    assign rst = ~rst_n;
+    logic replay_mode, replay_busy, replay_reset, replay_advance;
+    assign rst = ~rst_n && !replay_reset;
 
     // 2FF synchronizer at the I/O boundary. Synchronous reset to '0 keeps
     // the default LED view in spike mode (SW15=0). Use sw_sync_1 everywhere.
@@ -77,7 +79,7 @@ module spikenaut_soc_basys3_top #(
     (* ASYNC_REG = "TRUE" *) logic [15:0] sw_sync_1;
 
     always_ff @(posedge clk) begin
-        if (!rst) begin
+        if (rst_n) begin
             sw_sync_0 <= '0;
             sw_sync_1 <= '0;
         end else begin
@@ -95,6 +97,9 @@ module spikenaut_soc_basys3_top #(
         if (!rst) begin
             step_cnt <= '0;
             step_en  <= 1'b0;
+        end else if (replay_mode) begin
+            step_cnt <= '0;
+            step_en  <= replay_advance;
         end else if (step_cnt == STEP_DIV - 1) begin
             step_cnt <= '0;
             step_en  <= 1'b1;
@@ -118,7 +123,7 @@ module spikenaut_soc_basys3_top #(
         .BAUD_RATE (BAUD_RATE)
     ) u_bridge (
         .clk          (clk),
-        .rst_n        (rst),
+        .rst_n        (~rst_n),
         .uart_rx_pin  (uart_rx),
         .uart_tx_pin  (uart_tx),
         .rx_data      (bridge_rx_data),
@@ -246,8 +251,9 @@ module spikenaut_soc_basys3_top #(
             route_drop_pending    <= 1'b0;
             route_source_addr     <= '0;
             routed_input_index    <= '0;
-        end else if (protocol_stimuli_valid) begin
-            // A newer accepted frame supersedes lanes still draining from an
+        end else if (protocol_stimuli_valid && !(replay_mode && stimuli_pending)) begin
+            // Replay preserves an undrained mask until ADVANCE or RESET.
+            // In v3 a newer accepted frame supersedes lanes still draining from an
             // earlier one; the stale-lookup guard below discards whatever
             // completion the router may still produce for the old lane.
             stimuli_pending       <= 1'b1;
@@ -465,7 +471,7 @@ module spikenaut_soc_basys3_top #(
     logic [DATA_WIDTH-1:0] wram_din;
     logic        learn_en;
 
-    assign learn_en = sw_sync_1[14];
+    assign learn_en = sw_sync_1[14] && !replay_mode;
 
     always_comb begin
         wram_we   = 1'b0;
@@ -619,13 +625,40 @@ module spikenaut_soc_basys3_top #(
     always_ff @(posedge clk) begin
         if (!rst)
             response_armed <= 1'b0;
-        else if (consume_pending && !(|remaining_lane_mask))
+        else if (!replay_mode && consume_pending && !(|remaining_lane_mask))
             response_armed <= 1'b1;
         else if (lif_tick_done)
             response_armed <= 1'b0;
     end
 
-    assign frame_send = lif_tick_done && response_armed;
+    logic [7:0] replay_cmd, header_byte, protocol_tx_data;
+    logic header_active, replay_snapshot, protocol_tx_send;
+
+    // Only the dedicated Verilator target provides this simulation client.
+    // Ordinary builds retain v3 framing, arbitration and periodic enables.
+`ifdef HOST_STEP_SIM
+    SimHostStep u_replay (
+        .clk, .rst_n(~rst_n), .cmd(replay_cmd),
+        .stimuli_valid(protocol_stimuli_valid), .stimuli_pending, .route_resolved,
+        .entry_blocked(response_armed || stdp_busy || wr_pending || sw_sync_1[14]),
+        .tick_done(lif_tick_done), .tx_frame_active, .tx_busy(bridge_tx_busy),
+        .replay_mode, .replay_busy, .replay_reset, .replay_advance,
+        .replay_snapshot, .header_active, .header_byte
+    );
+`else
+    assign replay_mode     = 1'b0;
+    assign replay_busy     = 1'b0;
+    assign replay_reset    = 1'b0;
+    assign replay_advance  = 1'b0;
+    assign replay_snapshot = 1'b0;
+    assign header_active   = 1'b0;
+    assign header_byte     = '0;
+`endif
+
+    assign frame_send = (lif_tick_done && response_armed) || replay_snapshot;
+    // Hold the normal serializer behind the header, including its first byte.
+    assign bridge_tx_send = header_active ? !bridge_tx_busy : protocol_tx_send;
+    assign bridge_tx_data = header_active ? header_byte : protocol_tx_data;
 
     SocProtocolFsm #(
         .NUM_NEURONS (NUM_NEURONS),
@@ -635,9 +668,10 @@ module spikenaut_soc_basys3_top #(
         .rst_n         (rst),
         .rx_data       (bridge_rx_data),
         .rx_valid      (bridge_rx_valid),
-        .tx_data       (bridge_tx_data),
-        .tx_send       (bridge_tx_send),
-        .tx_busy       (bridge_tx_busy),
+        .tx_data       (protocol_tx_data),
+        .tx_send       (protocol_tx_send),
+        .tx_busy       (bridge_tx_busy || header_active),
+        .replay_mode, .replay_busy, .replay_cmd,
         .stimuli_out   (protocol_stimuli),
         .stimuli_valid (protocol_stimuli_valid),
         .potentials_in   (membrane_potentials),

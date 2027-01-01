@@ -107,6 +107,12 @@ module SocProtocolFsm #(
     input  logic                                 rd_ack,
     input  logic [WORD_WIDTH-1:0]                rd_dout,
 
+    // Simulation replay client (#121). In normal operation both inputs
+    // are tied low and no consumer listens to the reserved target.
+    input  logic                                 replay_mode,
+    input  logic                                 replay_busy,
+    output logic [7:0]                           replay_cmd,
+
     // Status outputs for SocStatusLeds (docs/led-map.md).  tx_frame_active
     // mirrors tx_active; do not name this port tx_busy (that is an input).
     output logic                                 rx_busy,
@@ -141,6 +147,7 @@ module SocProtocolFsm #(
         RX_READ_COLLECT
     } rx_state_t;
     rx_state_t rx_state;
+    logic discard_rx;
 
     // Read-dump serializer phases (#113).  Only the *_SEND_* / DUMP_HEADER
     // phases drive tx_send; DUMP_REQ / DUMP_WAIT own the rd_* handshake.
@@ -227,11 +234,13 @@ module SocProtocolFsm #(
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             rx_state       <= RX_WAIT_SYNC;
+            discard_rx     <= 1'b0;
             rx_byte_count  <= '0;
             rx_idle_count  <= '0;
             rx_payload     <= '0;
             stimuli_out    <= '0;
             stimuli_valid  <= 1'b0;
+            replay_cmd     <= '0;
             wr_en          <= 1'b0;
             wr_target      <= '0;
             wr_addr        <= '0;
@@ -249,12 +258,17 @@ module SocProtocolFsm #(
             rx_abort       <= 1'b0;
         end else begin
             stimuli_valid <= 1'b0;
+            replay_cmd    <= '0;
             wr_en         <= 1'b0;
             rd_cmd_valid  <= 1'b0;
             rx_abort      <= 1'b0;
 
             case (rx_state)
                 RX_WAIT_SYNC: begin
+                    // Drain a rejected frame in full. A payload byte that
+                    // resembles a sync must never become a second command.
+                    if (rx_valid)
+                        discard_rx <= replay_busy;
                     if (rx_valid && (rx_data == SYNC_BYTE)) begin
                         rx_byte_count <= '0;
                         rx_idle_count <= '0;
@@ -296,7 +310,7 @@ module SocProtocolFsm #(
 
                 RX_COMMIT: begin
                     stimuli_out   <= rx_payload;
-                    stimuli_valid <= 1'b1;
+                    stimuli_valid <= !discard_rx;
                     rx_state      <= RX_WAIT_SYNC;
                 end
 
@@ -317,8 +331,13 @@ module SocProtocolFsm #(
                             wr_addr   <= wr_addr_byte;
                             wr_target <= wr_target_byte[1:0];
                             wr_data   <= WORD_WIDTH'({wr_data_hi, rx_data});
-                            if (wr_target_byte <= WR_TARGET_MAX)
+                            if (!discard_rx && !replay_mode && wr_target_byte <= WR_TARGET_MAX)
                                 wr_en <= 1'b1;
+                            // A5 FE 01 op ~op is an invalid write on v3.
+                            // Decode only after the entire packet arrives.
+                            if (!discard_rx && wr_target_byte == 8'hFE &&
+                                wr_addr_byte == 8'h01 && rx_data == ~wr_data_hi)
+                                replay_cmd <= wr_data_hi;
                             rx_byte_count <= '0;
                             rx_state      <= RX_WAIT_SYNC;
                         end else begin
@@ -350,7 +369,8 @@ module SocProtocolFsm #(
                             rd_cmd_len_hi <= rx_data;
 
                         if (rx_byte_count == READ_PAYLOAD_BYTES - 1) begin
-                            if ((rd_cmd_target_byte <= RD_TARGET_MAX) &&
+                            if (!discard_rx && !replay_mode &&
+                                (rd_cmd_target_byte <= RD_TARGET_MAX) &&
                                 ({rd_cmd_len_hi, rx_data} != '0)) begin
                                 rd_cmd_valid  <= 1'b1;
                                 rd_cmd_target <= rd_cmd_target_byte[1:0];
