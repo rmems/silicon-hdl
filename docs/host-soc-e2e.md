@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
-<!-- Last updated: 2026-09-20 -->
+<!-- Last updated: 2026-11-02 -->
 
 # Host ↔ SoC end-to-end runbook (SiliconBridge v3.0)
 
@@ -222,13 +222,13 @@ the SoC would produce these potentials from these stimuli.
 | Host codec | A model of `process_stimuli` reproduces every golden request and recovers every response; wrong decodes must disagree | `tests/test_golden_frame_vectors.py` |
 | SoC codec | Golden bytes through the real `SocProtocolFsm`, both directions, idle and stalled; no 37th byte | `tb_SocFrameGolden` |
 | Assembled chain | 36 bytes demodulated off the real `uart_tx` line; `status_word[15:13]` checked by value | `tb_Basys3_Top` tests 13a / 13b |
-| Board | Program, LED heartbeat, live host session | [`phase-c-board-smoke.md`](phase-c-board-smoke.md) and below |
+| Host session on RTL | Exact potentials and spike flags, all 16 lanes, runtime writes, routes, soak; optionally the real crate | `scripts/cosim_host_e2e.sh` (Runbook A) |
+| Board | Program, LED heartbeat, live host session | [`phase-c-board-smoke.md`](phase-c-board-smoke.md) and Runbook B |
 
 The host model in `tests/test_golden_frame_vectors.py` is a transcription of the
-Rust decode, not the crate itself. Running the **real** crate against these bytes
-belongs to silicon-bridge's own suite; what the model buys is that a framing
-change made in *this* repository fails in *this* repository's CI rather than on a
-board.
+Rust decode, not the crate itself; what the model buys is that a framing change
+made in *this* repository fails in *this* repository's CI rather than on a board.
+To run the **real** crate against the real RTL, see the co-sim in Runbook A.
 
 ## Runbook A — simulation only (no board)
 
@@ -265,16 +265,80 @@ python3 -m pytest tests/test_golden_frame_vectors.py -q
 Both golden testbenches read their images by **repo-root-relative** path — run
 them from the repo root, or override the `*_FILE` parameters.
 
+### Host software against the real RTL
+
+`scripts/cosim_host_e2e.sh` builds the real `spikenaut_soc_basys3_top` around
+[`cosim_uart_pty.cpp`](../spikenaut-soc-sv/tb/cosim_uart_pty.cpp), which exposes
+its UART pins as a serial device and serializes bytes at the true 868 clocks per
+bit. Host programs open it with the same call they would use on a board. Linux
+only; needs `pyserial`.
+
+```bash
+bash scripts/cosim_host_e2e.sh
+```
+
+To add the real `silicon-bridge` crate's `uart_host_smoke`, which needs its own
+Rust toolchain (and `libudev` on Linux):
+
+```bash
+SILICON_BRIDGE_DIR=../silicon-bridge bash scripts/cosim_host_e2e.sh
+```
+
+**Why replies can be checked exactly.** Ticks free-run, so membrane traces are
+normally timing-dependent. The checker waits for the neural state to return to
+rest between requests. It then uses `lif_reference.py` to model one tick per
+active lane in ascending order and compares the snapshot after the final tick.
+An empty frame gets one no-input tick. The checker requires positive leak and
+thresholds to guarantee a return to rest. The checker reads the original
+weight and threshold words with `0xA6` immediately before their respective
+write probes.
+Custom banks must provide a threshold probe that changes a spike bit and
+distinct replies for columns 0 through 3, each distinguishable from all other
+destinations and from a dropped event. Use the freshly programmed identity
+route table. The stimulus replies check where a route delivers, while the
+protocol provides no way to read its stored encoding. If a restore write
+fails, the report names the affected target and addresses. Reprogram the test
+bitstream before another board run.
+
+| Proves | Does not prove |
+| --- | --- |
+| Host framing, lane and bit order, and signedness against the real RTL | Pin assignments or IO standards |
+| All 16 lanes compute the bank's values through UART, FSM, AER, and LIF | Timing closure, or that the bitstream matches this RTL |
+| Runtime weight, threshold, and route writes change the computation as predicted | The FTDI bridge, its driver, or real baud-rate error |
+| No 37th byte, and no desynchronization across a soak | Anything about a physical board — **a co-sim PASS is never board evidence** |
+
+The simulation runs slower than real time. That is harmless for logic, but the
+crate's default 100 ms I/O timeout needs roughly 4 MHz simulated, so a crate
+timeout can come from slow simulation or a missing RTL reply. Check the
+exact-value result and the simulator throughput together. The PTY launcher
+uses the shipped memory banks. The checker waits for the required idle ticks
+through the simulator's progress file, so slower simulation does not shorten
+the settle period. A custom simulator bank must match the checker's memory
+images. The physical board still uses a wall-clock settle delay.
+An unverified restore ends the write probes and is reported as a failure.
+
 ## Runbook B — board in the loop
 
-Prerequisites: a programmed Basys 3 (see
-[`phase-c-board-smoke.md`](phase-c-board-smoke.md) for the bitstream and JTAG
-steps) and the `silicon-bridge` crate checked out.
+Prerequisites: a Basys 3 on USB, Vivado for the first step, `pyserial`, and the
+`silicon-bridge` crate checked out. **Status: not yet run on a board** — see the
+[UART session log](phase-c-board-smoke.md#uart-host-session-log). Run Runbook A
+first: it rehearses these same programs against the RTL and costs seconds.
 
-1. **Program and confirm the design is alive.** Press BTNC to reset, set SW15
-   high for status mode, and confirm LED0 (`heartbeat`, ~1.95 Hz) is blinking.
-   A dark LED0 means the 1 ms divider is not running and no UART session will
-   work.
+1. **Program and confirm the design is alive.** Build and program from the repo
+   root:
+
+   ```bash
+   vivado -mode batch -source scripts/build_soc.tcl
+   ```
+
+   ```bash
+   vivado -mode batch -source scripts/program_basys3.tcl
+   ```
+
+   Press BTNC to reset, set SW15 high for status mode, and confirm LED0
+   (`heartbeat`, ~1.95 Hz) is blinking. A dark LED0 means the 1 ms divider is not
+   running and no UART session will work. Reprogram rather than reuse a board
+   that has seen other sessions: SW14 learning and `0xA5` writes survive BTNC.
 
 2. **Find the serial port.** The Basys 3's FTDI bridge appears as
    `/dev/ttyUSB*` on Linux, `/dev/cu.usbserial-*` on macOS, `COM*` on Windows.
@@ -294,18 +358,34 @@ steps) and the `silicon-bridge` crate checked out.
    echo `sw[15:0]`, so a distinctive pattern (SW15 high plus anything) gives you
    a free liveness check on the tail of the frame. The FSM samples the switches
    at `frame_send` and holds them for the whole ~3.1 ms frame, so a switch
-   flipped mid-transmission shows up in the *next* response.
+   flipped mid-transmission shows up in the *next* response. **Keep SW14 low**:
+   it enables STDP, which rewrites the weights being checked.
 
-4. **Send one request and read one response.** From the host crate:
+4. **Run the exact-value session.** `--expect-sw` is the switch pattern you set,
+   and is what proves the far end is this SoC rather than any device that answers
+   36 bytes. `--hold-fault-s` pauses with the invalid route's fault latched, so
+   you can confirm LD3 is lit by eye. This session is **Basys 3 evidence** only
+   with `--target basys3`:
 
-   ```rust
-   let mut bridge = silicon_bridge::FpgaBridge::open("/dev/serial/by-id/usb-Digilent_...")?;
-   let (potentials, spikes) = bridge.process_stimuli(&[0.5; 16])?;
+   ```bash
+   python3 scripts/host_e2e_check.py --target basys3 --port /dev/serial/by-id/usb-Digilent_... --expect-sw 0xAA5A --hold-fault-s 5 --json host-e2e-basys3.json
    ```
 
-   `process_stimuli` encodes with `encode_q88_signed` — **not** the
-   unsigned-magnitude `encode_q88_unsigned`, which flattens every inhibitory
-   input to `0`.
+   On Windows the board is a `COM*` port and the script runs natively. A failure
+   names the scenario and the neuron, and the JSON records each stimulus
+   request and response. Then, from a `silicon-bridge` checkout at its publish candidate,
+   run the crate's own session and record it in that repository's
+   `docs/hardware-smoke-note.md`
+   ([silicon-bridge#84](https://github.com/rmems/silicon-bridge/issues/84)):
+
+   ```bash
+   SILICON_BRIDGE_PORT=/dev/serial/by-id/usb-Digilent_... bash scripts/smoke-hardware-uart.sh
+   ```
+
+   The crate's `process_stimuli` encodes with `encode_q88_signed` — **not** the
+   unsigned-magnitude `encode_q88_unsigned`, which flattens every inhibitory input
+   to `0`. Log the result in the
+   [UART session log](phase-c-board-smoke.md#uart-host-session-log).
 
 5. **Read the board against the response — carefully.** With SW15 high,
    `status_word[12:8]` is `$countones(spike_hold)`, and `spike_hold` is
@@ -326,9 +406,10 @@ steps) and the `silicon-bridge` crate checked out.
    replaced as a whole vector each tick rather than accumulated, so it does
    track the current tick.
 
-6. **Confirm the frame length on the wire.** If the host ever blocks in
-   `read_exact`, or returns data that looks shifted by a byte or two, the frame
-   length is the first thing to check — not the network.
+6. **If it fails: confirm the frame length by hand.** The session above already
+   requires exactly 36 bytes. To look without any host software in the way — if
+   the host ever blocks in `read_exact`, or returns data that looks shifted by a
+   byte or two, the frame length is the first thing to check, not the network.
 
    Two things this has to get right, and both are easy to get wrong:
 

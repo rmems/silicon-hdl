@@ -322,6 +322,16 @@ else
 fi
 
 echo ""
+echo "=== Host E2E co-sim ==="
+# #54: the exact-value host session against the real SoC top over a PTY. Needs
+# pyserial (requirements-dev.txt). Set SILICON_BRIDGE_DIR to add the real crate.
+if bash scripts/cosim_host_e2e.sh; then
+  record "cosim/host_e2e" "PASS"
+else
+  record "cosim/host_e2e" "FAIL"
+fi
+
+echo ""
 echo "=== Verilator tb_HostStep + two-schedule reference check ==="
 if python3 scripts/test_host_step.py; then
   record "verilator/tb_HostStep+compare" "PASS"

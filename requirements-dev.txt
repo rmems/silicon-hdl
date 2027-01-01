@@ -2,3 +2,4 @@
 # Dev / CI tools for Python scripts (Deduplication Guardian coverage)
 pytest>=8.0
 pytest-cov>=5.0
+pyserial>=3.5
